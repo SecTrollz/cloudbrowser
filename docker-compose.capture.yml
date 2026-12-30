@@ -1,0 +1,62 @@
+# Opt-in traffic capture for handibot (see ./proxy/README.md).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.capture.yml up -d
+#
+# While this is on, every profile writes its TLS session keys to
+# ./data/keylogs. Anyone with those files plus a recording of the traffic can
+# read it, banking included. Remove a profile below to leave it out, and
+# delete ./data/keylogs when you're done.
+
+services:
+  traffic_capture:
+    build:
+      context: ./proxy/sidecar
+      dockerfile: Dockerfile
+    container_name: toast_traffic_capture
+    restart: unless-stopped
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    volumes:
+      - ./data/keylogs:/keylog
+    networks:
+      toast_net:
+        ipv4_address: 172.20.0.3
+    labels:
+      - "toast.role=traffic_capture"
+
+  browser_work:
+    volumes:
+      - ./data/keylogs/work:/keylog
+    environment:
+      - SSLKEYLOGFILE=/keylog/keylog.log
+
+  browser_personal:
+    volumes:
+      - ./data/keylogs/personal:/keylog
+    environment:
+      - SSLKEYLOGFILE=/keylog/keylog.log
+
+  browser_research:
+    volumes:
+      - ./data/keylogs/research:/keylog
+    environment:
+      - SSLKEYLOGFILE=/keylog/keylog.log
+
+  browser_social:
+    volumes:
+      - ./data/keylogs/social:/keylog
+    environment:
+      - SSLKEYLOGFILE=/keylog/keylog.log
+
+  browser_banking:
+    volumes:
+      - ./data/keylogs/banking:/keylog
+    environment:
+      - SSLKEYLOGFILE=/keylog/keylog.log
+
+  browser_dev:
+    volumes:
+      - ./data/keylogs/dev:/keylog
+    environment:
+      - SSLKEYLOGFILE=/keylog/keylog.log

@@ -22,16 +22,18 @@ No enterprise features. No user management. No telemetry. No monthly bill.
 ## Architecture
 
 ```
-Your Browser (localhost)
-       │
-       ├─ :8080 → Dashboard (Flask + Docker API)
-       │
-       ├─ :6901 → toast_work      (Chrome,   en-US/NY)
-       ├─ :6902 → toast_personal  (Firefox,  en-GB/London)
-       ├─ :6903 → toast_research  (Tor,      de-DE/Berlin)
-       ├─ :6904 → toast_social    (Chrome,   en-AU/Sydney)
-       ├─ :6905 → toast_banking   (Firefox,  en-US/Chicago)
-       └─ :6906 → toast_dev       (Chromium, en-US/LA)
+browser.yourdomain ── Cloudflare (Access + WAF) ── Tunnel ─┐
+localhost:8081 ────────────────────────────────────────────┤
+                                                           ▼
+                          Gateway (OWASP WAF, rate limits, login check)
+                                                           │
+       ┌─ /          → Dashboard ── Docker proxy (start/stop/restart only)
+       ├─ /p/work/     → toast_work      (Chrome,   en-US/NY)
+       ├─ /p/personal/ → toast_personal  (Firefox,  en-GB/London)
+       ├─ /p/research/ → toast_research  (Tor,      de-DE/Berlin)
+       ├─ /p/social/   → toast_social    (Chrome,   en-AU/Sydney)
+       ├─ /p/banking/  → toast_banking   (Firefox,  en-US/Chicago)
+       └─ /p/dev/      → toast_dev       (Chromium, en-US/LA)
 
 Each container:
   ├── Own Docker volume   (cookies, history, extensions)
@@ -78,9 +80,13 @@ chmod +x setup.sh toast.sh
 ./setup.sh
 ```
 
-That's it. Dashboard opens at **http://localhost:8080** (bound to localhost only — use an SSH tunnel to reach it on a remote server).
+Setup makes random secrets, asks you to choose a login password, and starts everything. Then open **http://localhost:8081** and log in.
 
-Each profile itself is served over **HTTPS** by KasmVNC with a self-signed cert (accept the browser warning), and gated behind a login prompt — username `kasm_user`, password is that profile's `*_VNC_PW` from `.env`. The dashboard also shows each profile's password (click to reveal, or copy) so you don't need to open `.env` by hand.
+One login covers the dashboard and every profile. You never see or type the profiles' own VNC passwords: the gateway adds them for you.
+
+**Forgot the password, or want a new one?** Run `./toast.sh set-password`, then `./toast.sh up`.
+
+**Upgrading from an older version?** Copy the new names from `.env.example` into your `.env`, replace every old `*_VNC_PW` value, and run `./toast.sh set-password`. Older versions showed those passwords to anyone who could open the dashboard.
 
 ---
 
@@ -127,8 +133,6 @@ Each profile itself is served over **HTTPS** by KasmVNC with a self-signed cert 
 
 The dashboard has an in-page switcher strip above the profile grid — click a profile icon (or press `1`-`6`) to view it live in an embedded panel, instead of opening a new tab per profile every time. `Open in new tab` is still there as a fallback.
 
-One-time friction to be aware of: each profile is its own HTTPS origin with its own self-signed cert, so the *first* time you switch to a given profile it may fail to embed (a browser won't let you click through a cert warning inside an iframe). If that happens, use `Open in new tab` once, accept the cert warning there, then come back to the dashboard — the switcher will embed it live from then on. The real fix for this friction is fronting everything behind a single reverse-proxied domain with one real cert (see `oci-cloud-init.sh`, which already scaffolds a `caddy/` directory for this) — not yet wired up.
-
 ## Automation Control API
 
 Each profile also exposes a small control API so an external caller (e.g. your own script or AI agent) can drive it through the *same* channel a human uses — the live KasmVNC/RFB session — rather than a separate automation-only path:
@@ -141,7 +145,7 @@ Each profile also exposes a small control API so an external caller (e.g. your o
 | POST | `/api/control/<name>/type` | `{"text":"..."}` | `{"ok":true}` |
 | POST | `/api/control/<name>/keypress` | `{"key":"enter"}` | `{"ok":true}` |
 
-Set a real `TOAST_SECRET` in `.env` and send it as `Authorization: Bearer <TOAST_SECRET>` — with it set, both this API and the container start/stop/restart API require it; with it unset (or left as the placeholder), auth is off (logged loudly on startup).
+Send `TOAST_SECRET` from `.env` as `Authorization: Bearer <TOAST_SECRET>`. This API only answers on this machine, at `127.0.0.1:8080`. The gateway refuses it, so it can't be reached from the internet even with the secret.
 
 ```bash
 curl -H "Authorization: Bearer $TOAST_SECRET" \
@@ -174,24 +178,31 @@ Available browser images from KasmWeb:
 
 ---
 
-## Hardening for Production Use
+## Security
 
-### 1. Change All VNC Passwords, and Set a Real TOAST_SECRET
+What's in place by default:
 
-Edit `.env` before first launch. VNC passwords must be 6+ chars. `TOAST_SECRET` gates the container-control and automation-control APIs (see [Automation Control API](#automation-control-api)) — leaving it as the placeholder runs both with no auth.
+- **Login on everything.** The gateway checks your login on every request, including the live streams. Five wrong passwords block that visitor for 15 minutes. Sessions end after an hour idle or 12 hours in total.
+- **Web application firewall.** The OWASP Core Rule Set, in blocking mode. If it blocks something it shouldn't, set `TOAST_WAF_MODE=DetectionOnly` while you look at `docker logs toast_gateway`, then set it back.
+- **No public ports.** Everything listens on this machine only.
+- **It won't start half-configured.** Missing or placeholder secrets stop it.
+- **A limited dashboard.** It can start, stop and restart browser profiles. It can't create containers or run commands.
+- **No traffic keys on disk.** Capture for handibot is opt-in, see `proxy/README.md`.
 
-### 2. Add a Reverse Proxy with TLS
+### 1. Putting it on the internet
 
-Put Caddy or nginx in front for HTTPS:
+Use Cloudflare Tunnel, so the server needs no open ports:
 
-```caddyfile
-toast.yourdomain.local {
-    reverse_proxy dashboard:8080
-}
-work.yourdomain.local {
-    reverse_proxy browser_work:6901
-}
-```
+1. In Cloudflare Zero Trust, make an **Access application** for your hostname that allows only your email. Do this first, so the site is never public without it.
+2. Make a **tunnel** and put its token in `.env` as `TUNNEL_TOKEN`. Set `TOAST_HOSTNAME` to your hostname.
+3. Route the hostname to `http://172.21.0.3:8080` and turn on **Protect with Access** for that route.
+4. Start it: `docker compose --profile tunnel up -d`
+
+You'll log in twice: once with Cloudflare, once here. That's on purpose, so one mistake doesn't expose your browsers.
+
+### 2. On AWS
+
+Give the server no inbound rules, require IMDSv2 and keep its hop limit at 1. That stops a page inside a profile from reaching the server's AWS credentials.
 
 ### 3. Add Per-Profile Proxy Routing (HTTP/SOCKS5)
 
@@ -205,16 +216,10 @@ environment:
 
 Or pass Chrome/Firefox flags via KasmVNC's startup command environment.
 
-### 4. Firewall the VNC Ports
+### 4. Known limits
 
-By default `docker-compose.yml` binds each profile's port to `0.0.0.0` so you can reach it from outside the host (e.g. a cloud VM's public IP). If you don't need that, bind to localhost instead and use an SSH tunnel or reverse proxy:
-
-```yaml
-ports:
-  - "127.0.0.1:6901:6901"
-```
-
-If you keep the `0.0.0.0` binding on a cloud VM, lock down access at the network/firewall layer (e.g. security group / NSG rules limited to your IP) in addition to the VNC password — don't rely on the password alone for an internet-facing port.
+- Profiles share one Docker network. Each still needs its own random password, but they aren't fully walled off from each other.
+- The Kasm browser images are pinned to 1.16.0. Update them regularly: an old browser is the likeliest way in.
 
 ### 5. Disposable Research Sessions
 

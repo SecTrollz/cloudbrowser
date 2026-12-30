@@ -1,23 +1,27 @@
-version: "3.9"
-
 # ╔═══════════════════════════════════════════════════════╗
 # ║           TOAST BROWSER — Single User Stack           ║
 # ║  Isolated, fingerprint-separated browser profiles     ║
 # ║  Built on KasmVNC open source streaming technology    ║
 # ╚═══════════════════════════════════════════════════════╝
 #
+# Reaching it:
+#   - From the internet: only through Cloudflare Tunnel -> gateway, which runs
+#     the WAF and checks the login on every request, live streams included.
+#   - On this machine: http://localhost:8081 (same gateway, same login).
+#   - Nothing listens on a public network interface. Keep it that way: Docker
+#     ports bypass ufw, so "0.0.0.0" here means open to the internet.
+#
 # Traffic capture (handibot integration, see ./proxy/README.md):
-#   - Every profile gets SSLKEYLOGFILE set - the default, no-CA capture
-#     path. The `traffic_capture` sidecar below passively decrypts each
-#     profile's traffic live using those keys; nothing is in the path.
+#   - OFF by default. It writes the keys that decrypt your traffic to disk,
+#     so it's only on when you add docker-compose.capture.yml.
 #   - The 5 non-Tor profiles also mount ./proxy/entrypoint-wrapper.sh +
 #     ./proxy/runtime/<profile>/ - an opt-in, per-profile, ephemeral CA
 #     fallback for when a rule needs to actually block something
 #     (`handibot proxy-ca-start <profile>`). Each profile has its own CA/
 #     port; none of this is baked into the image at build time, so turning
 #     it on/off/rotating it is just `docker compose restart <profile>`.
-#   - browser_research (Tor) only gets SSLKEYLOGFILE - no CA/proxy wiring,
-#     see the comment on that service for why.
+#   - browser_research (Tor) gets no CA/proxy wiring, see the comment on that
+#     service for why.
 
 networks:
   toast_net:
@@ -25,6 +29,15 @@ networks:
     ipam:
       config:
         - subnet: 172.20.0.0/24
+  # cloudflared, gateway and dashboard. Browser profiles aren't on it.
+  edge_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.21.0.0/24
+  # Dashboard to Docker proxy only. No internet, no browser profiles.
+  control_net:
+    internal: true
 
 volumes:
   profile_work:
@@ -44,46 +57,106 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+    image: toast-dashboard
     container_name: toast_dashboard
     restart: unless-stopped
     ports:
+      # For handibot and scripts on this machine, using TOAST_SECRET.
       - "127.0.0.1:8080:8080"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
       - dashboard_data:/data
       - ./profiles:/profiles:ro
       - ./docker-compose.yml:/app/docker-compose.yml:ro
     environment:
-      - TOAST_SECRET=${TOAST_SECRET:-changeme_use_env_file}
+      - TOAST_SECRET=${TOAST_SECRET:?run ./setup.sh first}
+      - TOAST_PASSWORD_HASH=${TOAST_PASSWORD_HASH:?run ./toast.sh set-password first}
+      - TOAST_TRUSTED_GATEWAY=172.21.0.3
+      - DOCKER_HOST=tcp://docker_proxy:2375
+    depends_on:
+      - docker_proxy
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     networks:
       toast_net:
         ipv4_address: 172.20.0.2
+      edge_net:
+        ipv4_address: 172.21.0.2
+      control_net:
     labels:
       - "toast.role=dashboard"
 
   # ─────────────────────────────────────────────
-  # handibot's default traffic-capture path: passive SSLKEYLOGFILE
-  # decryption. Privileged (NET_RAW/NET_ADMIN) so raw packet capture works
-  # with no host-level sudo/setcap - see ./proxy/README.md.
-  # handibot's KeylogCaptureService launches/stops tshark in here via
-  # `docker exec`, it doesn't run anything itself by default.
+  # The dashboard's narrow door to Docker: look at containers, and start,
+  # stop or restart them. It can't create any, run commands in them, or
+  # touch the host.
   # ─────────────────────────────────────────────
-  traffic_capture:
-    build:
-      context: ./proxy/sidecar
-      dockerfile: Dockerfile
-    container_name: toast_traffic_capture
+  docker_proxy:
+    image: tecnativa/docker-socket-proxy@sha256:db498882be4d6725fecebfe4654e69738ace919c783702d7116dd650aeeda57a
+    container_name: toast_docker_proxy
     restart: unless-stopped
-    cap_add:
-      - NET_RAW
-      - NET_ADMIN
+    environment:
+      - CONTAINERS=1
+      - POST=0
+      - DISABLE_IPV6=1
+      - ALLOW_START=1
+      - ALLOW_STOP=1
+      - ALLOW_RESTARTS=1
     volumes:
-      - ./data/keylogs:/keylog
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - control_net
+
+  # ─────────────────────────────────────────────
+  # Gateway: OWASP Core Rule Set WAF, rate limits, login check
+  # ─────────────────────────────────────────────
+  gateway:
+    image: owasp/modsecurity-crs@sha256:9b03c9dc266f944e2383c8ed7d941ad02493cdc931b254122925d54e0861c76d
+    container_name: toast_gateway
+    restart: unless-stopped
+    depends_on:
+      - dashboard
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - ./gateway/default.conf.template:/etc/nginx/templates/conf.d/default.conf.template:ro
+    environment:
+      - TOAST_HOSTNAME=${TOAST_HOSTNAME:-browser.byteswamp.com}
+      - MODSEC_RULE_ENGINE=${TOAST_WAF_MODE:-On}
+      - BLOCKING_PARANOIA=1
+      # Rule hits and the request line only. The image's default also logs
+      # cookies and form bodies, which would include the login password.
+      - MODSEC_AUDIT_LOG_PARTS=AHZ
+    security_opt:
+      - no-new-privileges:true
     networks:
       toast_net:
-        ipv4_address: 172.20.0.3
-    labels:
-      - "toast.role=traffic_capture"
+        ipv4_address: 172.20.0.4
+      edge_net:
+        ipv4_address: 172.21.0.3
+
+  # ─────────────────────────────────────────────
+  # Cloudflare Tunnel. Connects outwards, so the server needs no open ports.
+  # Start with: docker compose --profile tunnel up -d
+  # In Cloudflare, point the hostname at http://172.21.0.3:8080
+  # ─────────────────────────────────────────────
+  cloudflared:
+    image: cloudflare/cloudflared:2026.12.2
+    container_name: toast_cloudflared
+    restart: unless-stopped
+    profiles: [tunnel]
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN:-}
+    depends_on:
+      - gateway
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - edge_net
 
   # ─────────────────────────────────────────────
   # PROFILE: Work — Chrome, professional persona
@@ -96,21 +169,19 @@ services:
     user: root
     entrypoint: ["/handibot-proxy-mount/entrypoint-wrapper.sh"]
     ports:
-      - "0.0.0.0:6901:6901"
+      - "127.0.0.1:6901:6901"
     volumes:
       - profile_work:/home/kasm-user
       - ./proxy/entrypoint-wrapper.sh:/handibot-proxy-mount/entrypoint-wrapper.sh:ro
       - ./proxy/runtime/work:/handibot-proxy-mount/runtime:ro
-      - ./data/keylogs/work:/keylog
     environment:
-      - VNC_PW=${WORK_VNC_PW:-workpass123}
+      - VNC_PW=${WORK_VNC_PW:?run ./setup.sh first}
       - KASM_SVC_AUDIO=0
       # Fingerprint overrides
       - LANG=en-US
       - TZ=America/New_York
       - VNCOPTIONS=-SecurityTypes None
       - HANDIBOT_BROWSER_ENGINE=chrome
-      - SSLKEYLOGFILE=/keylog/keylog.log
     networks:
       toast_net:
         ipv4_address: 172.20.0.10
@@ -135,20 +206,18 @@ services:
     user: root
     entrypoint: ["/handibot-proxy-mount/entrypoint-wrapper.sh"]
     ports:
-      - "0.0.0.0:6902:6901"
+      - "127.0.0.1:6902:6901"
     volumes:
       - profile_personal:/home/kasm-user
       - ./proxy/entrypoint-wrapper.sh:/handibot-proxy-mount/entrypoint-wrapper.sh:ro
       - ./proxy/runtime/personal:/handibot-proxy-mount/runtime:ro
-      - ./data/keylogs/personal:/keylog
     environment:
-      - VNC_PW=${PERSONAL_VNC_PW:-personalpass123}
+      - VNC_PW=${PERSONAL_VNC_PW:?run ./setup.sh first}
       - KASM_SVC_AUDIO=0
       - LANG=en-GB
       - TZ=Europe/London
       - VNCOPTIONS=-SecurityTypes None
       - HANDIBOT_BROWSER_ENGINE=firefox
-      - SSLKEYLOGFILE=/keylog/keylog.log
     networks:
       toast_net:
         ipv4_address: 172.20.0.11
@@ -166,11 +235,7 @@ services:
   # PROFILE: Research — Tor Browser, anonymous
   # Deliberately NOT routed through handibot's CA/mitmproxy fallback -
   # forcing a forward proxy on top of Tor's own circuit routing conflicts
-  # with the point of this profile and could weaken its anonymity. It DOES
-  # get SSLKEYLOGFILE set (harmless - just logs a secret Firefox already
-  # computes locally, doesn't touch Tor's routing) though its useful yield
-  # is low (decrypts only the outer hop to the guard relay, not the
-  # destination site, since that's onion-wrapped). See
+  # with the point of this profile and could weaken its anonymity. See
   # ./proxy/README.md "Why browser_research is excluded".
   # ─────────────────────────────────────────────
   browser_research:
@@ -179,17 +244,15 @@ services:
     restart: unless-stopped
     shm_size: "512m"
     ports:
-      - "0.0.0.0:6903:6901"
+      - "127.0.0.1:6903:6901"
     volumes:
       - profile_research:/home/kasm-user
-      - ./data/keylogs/research:/keylog
     environment:
-      - VNC_PW=${RESEARCH_VNC_PW:-researchpass123}
+      - VNC_PW=${RESEARCH_VNC_PW:?run ./setup.sh first}
       - KASM_SVC_AUDIO=0
       - LANG=de-DE
       - TZ=Europe/Berlin
       - VNCOPTIONS=-SecurityTypes None
-      - SSLKEYLOGFILE=/keylog/keylog.log
     networks:
       toast_net:
         ipv4_address: 172.20.0.12
@@ -214,20 +277,18 @@ services:
     user: root
     entrypoint: ["/handibot-proxy-mount/entrypoint-wrapper.sh"]
     ports:
-      - "0.0.0.0:6904:6901"
+      - "127.0.0.1:6904:6901"
     volumes:
       - profile_social:/home/kasm-user
       - ./proxy/entrypoint-wrapper.sh:/handibot-proxy-mount/entrypoint-wrapper.sh:ro
       - ./proxy/runtime/social:/handibot-proxy-mount/runtime:ro
-      - ./data/keylogs/social:/keylog
     environment:
-      - VNC_PW=${SOCIAL_VNC_PW:-socialpass123}
+      - VNC_PW=${SOCIAL_VNC_PW:?run ./setup.sh first}
       - KASM_SVC_AUDIO=0
       - LANG=en-AU
       - TZ=Australia/Sydney
       - VNCOPTIONS=-SecurityTypes None
       - HANDIBOT_BROWSER_ENGINE=chrome
-      - SSLKEYLOGFILE=/keylog/keylog.log
     networks:
       toast_net:
         ipv4_address: 172.20.0.13
@@ -252,20 +313,18 @@ services:
     user: root
     entrypoint: ["/handibot-proxy-mount/entrypoint-wrapper.sh"]
     ports:
-      - "0.0.0.0:6905:6901"
+      - "127.0.0.1:6905:6901"
     volumes:
       - profile_banking:/home/kasm-user
       - ./proxy/entrypoint-wrapper.sh:/handibot-proxy-mount/entrypoint-wrapper.sh:ro
       - ./proxy/runtime/banking:/handibot-proxy-mount/runtime:ro
-      - ./data/keylogs/banking:/keylog
     environment:
-      - VNC_PW=${BANKING_VNC_PW:-bankingpass123}
+      - VNC_PW=${BANKING_VNC_PW:?run ./setup.sh first}
       - KASM_SVC_AUDIO=0
       - LANG=en-US
       - TZ=America/Chicago
       - VNCOPTIONS=-SecurityTypes None
       - HANDIBOT_BROWSER_ENGINE=firefox
-      - SSLKEYLOGFILE=/keylog/keylog.log
     networks:
       toast_net:
         ipv4_address: 172.20.0.14
@@ -290,20 +349,18 @@ services:
     user: root
     entrypoint: ["/handibot-proxy-mount/entrypoint-wrapper.sh"]
     ports:
-      - "0.0.0.0:6906:6901"
+      - "127.0.0.1:6906:6901"
     volumes:
       - profile_dev:/home/kasm-user
       - ./proxy/entrypoint-wrapper.sh:/handibot-proxy-mount/entrypoint-wrapper.sh:ro
       - ./proxy/runtime/dev:/handibot-proxy-mount/runtime:ro
-      - ./data/keylogs/dev:/keylog
     environment:
-      - VNC_PW=${DEV_VNC_PW:-devpass123}
+      - VNC_PW=${DEV_VNC_PW:?run ./setup.sh first}
       - KASM_SVC_AUDIO=0
       - LANG=en-US
       - TZ=America/Los_Angeles
       - VNCOPTIONS=-SecurityTypes None
       - HANDIBOT_BROWSER_ENGINE=chromium
-      - SSLKEYLOGFILE=/keylog/keylog.log
     networks:
       toast_net:
         ipv4_address: 172.20.0.15

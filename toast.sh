@@ -24,6 +24,7 @@ Commands:
   nuke <name>     Destroy a profile's volume (wipes all data!)
   open <name>     Open a profile in your browser
   add <name>      Scaffold a new profile in docker-compose.yml
+  set-password    Choose a new password for the login page
   help            Show this message
 
 Profiles: ${PROFILES[*]}
@@ -55,19 +56,24 @@ status() {
 }
 
 open_profile() {
-  local name="$1"
-  local port
-  port=$(docker inspect "toast_${name}" --format '{{index .Config.Labels "toast.port"}}' 2>/dev/null)
-  if [ -z "$port" ]; then
-    echo -e "${RED}Profile '$name' not found.${RESET}"; exit 1
-  fi
-  local url="https://localhost:${port}"
-  echo -e "Opening ${BOLD}$name${RESET} → $url"
-  echo -e "  (self-signed cert — accept the browser warning; login user: ${BOLD}kasm_user${RESET}, password from .env)"
+  local url="http://localhost:8081/p/$1/?path=p/$1/websockify&autoconnect=true&resize=remote"
+  echo "Log in first at http://localhost:8081, then open:"
+  echo "  $url"
   if command -v xdg-open &>/dev/null; then xdg-open "$url"
   elif command -v open &>/dev/null; then open "$url"
-  else echo "Navigate to: $url"
   fi
+}
+
+set_password() {
+  local line
+  docker image inspect toast-dashboard &>/dev/null || docker build -q -t toast-dashboard . >/dev/null
+  # Prompts go to the terminal; only the finished line lands in $line.
+  line=$(docker run --rm -it toast-dashboard python auth.py | tee /dev/tty | tr -d '\r' | grep '^TOAST_PASSWORD_HASH=scrypt:') \
+    || { echo -e "${RED}Password not changed.${RESET}"; exit 1; }
+  grep -v '^TOAST_PASSWORD_HASH=' .env > .env.new
+  echo "$line" >> .env.new
+  chmod 600 .env.new && mv .env.new .env
+  echo -e "${GREEN}✓ Password saved. Run ./toast.sh up to apply it.${RESET}"
 }
 
 nuke_profile() {
@@ -77,8 +83,13 @@ nuke_profile() {
   if [ "$confirm" != "$name" ]; then
     echo "Aborted."; exit 0
   fi
-  docker compose stop "browser_${name}" 2>/dev/null || true
-  docker volume rm "toastbrowser_profile_${name}" 2>/dev/null || true
+  # A volume can't be removed while a container, even a stopped one, uses it.
+  docker compose rm -sf "browser_${name}"
+  local volumes
+  volumes=$(docker volume ls -q --filter "label=com.docker.compose.volume=profile_${name}")
+  if [ -n "$volumes" ] && ! docker volume rm $volumes; then
+    echo -e "${RED}Could not remove the data for '$name'. It has NOT been wiped.${RESET}"; exit 1
+  fi
   echo -e "${GREEN}✓ Profile '$name' nuked. Fresh fingerprint on next start.${RESET}"
 }
 
@@ -92,5 +103,6 @@ case "${1:-help}" in
   logs)     docker logs -f "toast_${2:?'Profile name required'}" ;;
   open)     open_profile "${2:?'Profile name required'}" ;;
   nuke)     nuke_profile "${2:?'Profile name required'}" ;;
+  set-password) set_password ;;
   help|*)   usage ;;
 esac

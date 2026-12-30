@@ -34,23 +34,34 @@ check_dep() {
 
 echo -e "\n${BOLD}Checking dependencies...${RESET}"
 check_dep docker
-check_dep "docker compose" 2>/dev/null || check_dep docker-compose
+if ! docker compose version &>/dev/null; then
+  echo -e "${RED}✗ Docker Compose v2 not found. Please install it first.${RESET}"
+  exit 1
+fi
+echo -e "${GREEN}✓ docker compose found${RESET}"
 
 # ── .env setup ───────────────────────────────────────────
 if [ ! -f ".env" ]; then
   echo -e "\n${BOLD}Creating .env from template...${RESET}"
   cp .env.example .env
 
-  # Generate a random secret
-  SECRET=$(tr -dc 'a-zA-Z0-9' </dev/urandom | head -c 48 2>/dev/null || echo "please_set_manually_$(date +%s)")
-  sed -i "s/replace_this_with_a_long_random_string/$SECRET/" .env
+  chmod 600 .env
 
-  echo -e "${YELLOW}⚠  .env created with auto-generated secret.${RESET}"
-  echo -e "${YELLOW}   IMPORTANT: Change the VNC passwords in .env before use!${RESET}"
-  echo ""
-  echo -e "   Edit: ${BOLD}.env${RESET}"
-  echo ""
-  read -p "   Press Enter to continue with defaults, or Ctrl+C to edit first... "
+  # Random values for everything. You never need to type the VNC ones: the
+  # gateway signs you in to each profile once you've logged in.
+  while grep -q '=GENERATE$' .env; do
+    sed -i "0,/=GENERATE$/s//=$(openssl rand -hex 24)/" .env
+  done
+  echo -e "${GREEN}✓ .env created with random secrets${RESET}"
+fi
+
+# ── Build, then choose the login password ────────────────
+echo -e "\n${BOLD}Building dashboard...${RESET}"
+docker build -q -t toast-dashboard . >/dev/null
+
+if ! grep -q '^TOAST_PASSWORD_HASH=scrypt:' .env; then
+  echo -e "\n${BOLD}Choose the password for the login page${RESET}"
+  ./toast.sh set-password
 fi
 
 # ── Pull images ──────────────────────────────────────────
@@ -70,17 +81,14 @@ docker pull kasmweb/tor-browser:1.16.0
 # ── Create profiles dir ──────────────────────────────────
 mkdir -p profiles
 
-# ── Build & start ────────────────────────────────────────
-echo -e "\n${BOLD}Building dashboard...${RESET}"
-docker compose build dashboard
-
+# ── Start ────────────────────────────────────────
 echo -e "\n${BOLD}Starting Toast Browser stack...${RESET}"
 docker compose up -d
 
 # ── Wait for dashboard ───────────────────────────────────
 echo -e "\n${BOLD}Waiting for dashboard to be ready...${RESET}"
 for i in {1..20}; do
-  if curl -sf http://localhost:8080 &>/dev/null; then
+  if curl -sf http://localhost:8081 &>/dev/null; then
     break
   fi
   echo -n "."
@@ -88,15 +96,8 @@ for i in {1..20}; do
 done
 
 echo -e "\n\n${GREEN}${BOLD}✓ Toast Browser is running!${RESET}\n"
-echo -e "  Dashboard:  ${BOLD}http://localhost:8080${RESET}"
+echo -e "  Dashboard:  ${BOLD}http://localhost:8081${RESET}"
 echo ""
-echo -e "  Profiles (HTTPS, self-signed cert — accept the browser warning):"
-echo -e "    💼 Work      → ${BOLD}https://localhost:6901${RESET}"
-echo -e "    🏠 Personal  → ${BOLD}https://localhost:6902${RESET}"
-echo -e "    🔬 Research  → ${BOLD}https://localhost:6903${RESET}"
-echo -e "    📱 Social    → ${BOLD}https://localhost:6904${RESET}"
-echo -e "    🏦 Banking   → ${BOLD}https://localhost:6905${RESET}"
-echo -e "    💻 Dev       → ${BOLD}https://localhost:6906${RESET}"
+echo -e "  Log in with the password you just chose, then open any profile from there."
 echo ""
-echo -e "${YELLOW}  Login user: kasm_user — password is the *_VNC_PW value for that profile in .env${RESET}"
 echo -e "${CYAN}  Run './toast.sh help' for management commands${RESET}\n"

@@ -15,9 +15,16 @@ booted with this wrapper in place, and `tshark` isn't installed anywhere
 in the sandbox this was built in, so the sidecar hasn't captured anything
 live either. Verify a real `docker compose up` before relying on this.
 
-## Tier 1: SSLKEYLOGFILE passive capture (default, every profile)
+## Tier 1: SSLKEYLOGFILE passive capture (opt-in)
 
-Every `browser_*` service in `docker-compose.yml` sets
+Off unless you add `docker-compose.capture.yml`, because it writes the keys
+that decrypt your traffic to disk:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.capture.yml up -d
+```
+
+Every `browser_*` service in `docker-compose.capture.yml` sets
 `SSLKEYLOGFILE=/keylog/keylog.log` and mounts `./data/keylogs/<profile>:/keylog`.
 Chrome/Chromium/Firefox all natively write their TLS session secrets there
 - no wrapper script needed for this part, confirmed via
@@ -37,7 +44,7 @@ This tier never blocks anything - nothing is in the traffic path, it's
 purely observational.
 
 `browser_research` (Tor) gets `SSLKEYLOGFILE` too (harmless - see its
-comment in `docker-compose.yml`), same mechanism, same low-value caveat as
+note in `docker-compose.capture.yml`), same mechanism, same low-value caveat as
 documented there.
 
 ## Tier 2: ephemeral, per-profile CA/mitmproxy fallback (opt-in)

@@ -12,12 +12,15 @@ import base64
 import asyncio
 import tempfile
 import threading
+import hmac
+import sys
 import yaml
 import websockets
-from functools import wraps
 from flask import Flask, render_template_string, jsonify, request, redirect, Response
 import docker
 from vncdotool import api as vnc_api
+
+import auth
 
 app = Flask(__name__)
 client = docker.from_env()
@@ -31,12 +34,24 @@ KASM_INTERNAL_PORT = "6901"
 KASM_WS_PATH = "/websockify"
 KASM_USER = "kasm_user"
 
-if not TOAST_SECRET or TOAST_SECRET == DEFAULT_SECRET_PLACEHOLDER:
-    print("=" * 60)
-    print("WARNING: TOAST_SECRET is unset or still the default placeholder.")
-    print("  /api/container/* and /api/control/* are running WITHOUT auth.")
-    print("  Set a real TOAST_SECRET in .env to require a bearer token.")
-    print("=" * 60)
+PASSWORD_HASH = os.environ.get("TOAST_PASSWORD_HASH", "")
+TRUSTED_GATEWAY = os.environ.get("TOAST_TRUSTED_GATEWAY", "")
+SESSION_COOKIE = "toast_session"
+COOKIE_SECURE = os.environ.get("TOAST_COOKIE_SECURE", "true").lower() != "false"
+PLACEHOLDER_SECRETS = {"", DEFAULT_SECRET_PLACEHOLDER, "replace_this_with_a_long_random_string"}
+
+sessions = auth.Sessions()
+login_throttle = auth.Throttle()
+
+def check_config():
+    """Refuse to start without real credentials, rather than run open."""
+    problems = []
+    if TOAST_SECRET in PLACEHOLDER_SECRETS or len(TOAST_SECRET) < 32:
+        problems.append("TOAST_SECRET must be a random string of 32+ characters")
+    if not auth.valid_hash(PASSWORD_HASH):
+        problems.append("TOAST_PASSWORD_HASH is missing or broken (run: ./toast.sh set-password)")
+    if problems:
+        sys.exit("Not starting:\n  - " + "\n  - ".join(problems))
 
 def parse_env(env_list):
     d = {}
@@ -131,6 +146,8 @@ def get_profiles():
 def container_action(name, action):
     try:
         c = client.containers.get(name)
+        if c.labels.get("toast.role") != "browser":
+            return {"ok": False, "error": "not a browser profile"}
         if action == "start":
             c.start()
         elif action == "stop":
@@ -141,18 +158,42 @@ def container_action(name, action):
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-def require_auth(fn):
-    """Gate an endpoint behind Authorization: Bearer <TOAST_SECRET>.
-    No-op (auth disabled) if TOAST_SECRET is unset/still the placeholder —
-    see the startup warning printed above."""
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        if TOAST_SECRET and TOAST_SECRET != DEFAULT_SECRET_PLACEHOLDER:
-            supplied = request.headers.get("Authorization", "")
-            if supplied != f"Bearer {TOAST_SECRET}":
-                return jsonify({"ok": False, "error": "unauthorized"}), 401
-        return fn(*args, **kwargs)
-    return wrapper
+def has_api_token():
+    supplied = request.headers.get("Authorization", "")
+    return hmac.compare_digest(supplied.encode(), f"Bearer {TOAST_SECRET}".encode())
+
+def client_address():
+    # Only the gateway may say who the visitor is. Anyone else who sends the
+    # header (a compromised profile, say) is counted under their own address.
+    if TRUSTED_GATEWAY and request.remote_addr == TRUSTED_GATEWAY:
+        return request.headers.get("X-Real-IP") or request.remote_addr
+    return request.remote_addr or "unknown"
+
+# Everything needs a login unless it's listed here, so a new route is
+# private by default.
+PUBLIC_ENDPOINTS = {"login", "healthz"}
+
+@app.before_request
+def require_login():
+    if request.endpoint in PUBLIC_ENDPOINTS or has_api_token():
+        return None
+    if not sessions.valid(request.cookies.get(SESSION_COOKIE)):
+        if request.path == "/" and request.method == "GET":
+            return redirect("/login")
+        return jsonify({"ok": False, "error": "login required"}), 401
+    # Another site can't add this header without permission, so a form or
+    # script elsewhere can't act with the owner's session.
+    if request.method not in ("GET", "HEAD") and request.headers.get("X-Toast") != "1":
+        return jsonify({"ok": False, "error": "missing X-Toast header"}), 403
+    return None
+
+@app.after_request
+def security_headers(resp):
+    resp.headers.setdefault("Cache-Control", "no-store")
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    return resp
 
 def get_profile_by_name(name):
     for p in get_profiles():
@@ -351,8 +392,6 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Toast Browser</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
 <style>
   :root {
     --bg: #0a0a0f;
@@ -364,8 +403,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     --accent: #7c6cfc;
     --green: #22d3a0;
     --red: #f4476b;
-    --mono: 'Space Mono', monospace;
-    --sans: 'DM Sans', sans-serif;
+    --mono: 'Space Mono', ui-monospace, monospace;
+    --sans: 'DM Sans', system-ui, sans-serif;
   }
 
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -875,6 +914,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <span>{{ profiles|length }} profiles</span>
     <span>{{ profiles|selectattr('running')|list|length }} active</span>
   </div>
+  <button class="btn" style="flex:none; padding:10px 16px" onclick="logout()">Log out</button>
 </header>
 
 <main>
@@ -948,7 +988,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <div class="principle">
         <div class="principle-icon">🔒</div>
         <div class="principle-title">No Shared Secrets</div>
-        <div class="principle-text">Each profile has its own VNC password. The dashboard never exposes container internals.</div>
+        <div class="principle-text">Each profile has its own VNC password. The dashboard signs you in without ever sending it to your browser.</div>
       </div>
     </div>
   </div>
@@ -993,22 +1033,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="fp-row"><span class="fp-key">timezone</span><span class="fp-val">{{ p.tz }}</span></div>
         <div class="fp-row"><span class="fp-key">storage</span><span class="fp-val">isolated volume</span></div>
       </div>
-
-      <div class="login-block">
-        <div class="fp-row"><span class="fp-key">user</span><span class="fp-val">kasm_user</span></div>
-        <div class="fp-row">
-          <span class="fp-key">pass</span>
-          <span class="fp-val pw-mask" data-pw="{{ p.vnc_pw }}" onclick="togglePw(this)" title="click to reveal">••••••••••••</span>
-          <button class="copy-btn" onclick="copyPw(this, '{{ p.vnc_pw }}')" title="copy password">📋</button>
-        </div>
-      </div>
       {% endif %}
 
       <div class="actions">
         {% if not p.deployed %}
         <span class="btn" style="opacity:0.5; cursor:default;" title="run the command above on the host">not deployed</span>
         {% elif p.running %}
-        <a href="https://{{ request.host.split(':')[0] }}:{{ p.port }}" target="_blank" class="btn btn-open">↗ Open</a>
+        <a href="{{ stream_url(p.name) }}" target="_blank" rel="noopener" class="btn btn-open">↗ Open</a>
         <button class="btn btn-stop" onclick="containerAction('{{ p.container }}', 'stop')">■ Stop</button>
         <button class="btn" onclick="containerAction('{{ p.container }}', 'restart')">↺</button>
         {% else %}
@@ -1033,12 +1064,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 </footer>
 
 <script>
-const TOAST_PROFILES = {{ profiles_json|safe }};
-const TOAST_TOKEN = {{ toast_token|tojson }};
+const TOAST_PROFILES = {{ profiles_data|tojson }};
 
-function apiFetch(url, opts = {}) {
-  opts.headers = Object.assign({}, opts.headers, TOAST_TOKEN ? {"Authorization": `Bearer ${TOAST_TOKEN}`} : {});
-  return fetch(url, opts);
+async function apiFetch(url, opts = {}) {
+  opts.headers = Object.assign({}, opts.headers, {'X-Toast': '1'});
+  const res = await fetch(url, opts);
+  if (res.status === 401) location.href = '/login';
+  return res;
+}
+
+async function logout() {
+  await apiFetch('/logout', { method: 'POST' });
+  location.href = '/login';
 }
 
 async function containerAction(name, action) {
@@ -1058,10 +1095,6 @@ async function containerAction(name, action) {
     alert('Request failed: ' + e.message);
     btn.disabled = false;
   }
-}
-
-function togglePw(el) {
-  el.textContent = el.textContent.includes('•') ? el.dataset.pw : '••••••••••••';
 }
 
 function copyPw(btn, pw) {
@@ -1086,8 +1119,7 @@ function switchProfile(name) {
   document.querySelectorAll('.switcher-item').forEach(el =>
     el.classList.toggle('active', el.dataset.name === name));
 
-  const host = location.hostname;
-  const url = `https://${host}:${p.port}/`;
+  const url = p.url;
   document.getElementById('switcher-newtab').href = url;
   document.getElementById('workspace-fallback-link').href = url;
 
@@ -1133,23 +1165,100 @@ window.addEventListener('keydown', (e) => {
 </body>
 </html>"""
 
+LOGIN_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Log in - Toast Browser</title>
+<style>
+  body { background:#0a0a0f; color:#e8e8f0; font:16px system-ui,sans-serif; min-height:100vh; margin:0; display:grid; place-items:center; }
+  form { width:min(320px, 88vw); display:grid; gap:14px; }
+  h1 { font-size:20px; margin:0 0 6px; }
+  input, button { font:inherit; padding:12px; border-radius:10px; }
+  input { background:#12121a; color:inherit; border:1px solid #6b6b8a; }
+  button { background:#7c6cfc; color:#0a0a0f; font-weight:600; border:0; cursor:pointer; }
+  :focus-visible { outline:3px solid #22d3a0; outline-offset:2px; }
+  .error { color:#ff8ba3; margin:0; }
+</style></head><body>
+<form method="post" action="/login">
+  <h1>Toast Browser</h1>
+  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+  <button type="submit">Log in</button>
+</form></body></html>"""
+
+@app.route("/healthz")
+def healthz():
+    return "ok"
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "GET":
+        if sessions.valid(request.cookies.get(SESSION_COOKIE)):
+            return redirect("/")
+        return render_template_string(LOGIN_HTML, error=None)
+    who = client_address()
+    if login_throttle.blocked(who):
+        print(f"[login] throttled {who}", flush=True)
+        return render_template_string(
+            LOGIN_HTML, error="Too many wrong passwords. Try again in 15 minutes."), 429
+    if not auth.verify_password(request.form.get("password", "")[:1024], PASSWORD_HASH):
+        login_throttle.fail(who)
+        print(f"[login] wrong password from {who}", flush=True)
+        return render_template_string(LOGIN_HTML, error="Wrong password."), 401
+    login_throttle.clear(who)
+    print(f"[login] ok from {who}", flush=True)
+    resp = redirect("/")
+    resp.set_cookie(SESSION_COOKIE, sessions.create(), httponly=True,
+                    secure=COOKIE_SECURE, samesite="Lax", max_age=12 * 3600)
+    return resp
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    sessions.end(request.cookies.get(SESSION_COOKIE))
+    resp = jsonify({"ok": True})
+    resp.delete_cookie(SESSION_COOKIE)
+    return resp
+
+def stream_url(name):
+    return f"/p/{name}/?path=p/{name}/websockify&autoconnect=true&resize=remote"
+
+_stream_cache = {}
+
+@app.route("/internal/stream-auth/<name>")
+def stream_auth(name):
+    """The gateway asks this before proxying anything under /p/<name>/.
+    It answers with where the profile is and its VNC login, which the gateway
+    adds to the upstream request. The gateway never exposes this route."""
+    if request.headers.get("X-Toast-Gateway") != "1":
+        return "", 404
+    hit = _stream_cache.get(name)
+    if not hit or time.monotonic() - hit[0] > 5:
+        p = get_profile_by_name(name)
+        if not p or not p["running"] or not p["ip"]:
+            return "", 403
+        login_header = base64.b64encode(f"{KASM_USER}:{p['vnc_pw']}".encode()).decode()
+        hit = (time.monotonic(), p["ip"], f"Basic {login_header}")
+        _stream_cache[name] = hit
+    resp = Response(status=204)
+    resp.headers["X-Toast-Upstream"] = f"{hit[1]}:{KASM_INTERNAL_PORT}"
+    resp.headers["X-Toast-Authorization"] = hit[2]
+    return resp
+
 @app.route("/")
 def index():
     profiles = get_profiles()
-    profiles_json = json.dumps([
-        {"name": p["name"], "port": p["port"], "running": p["running"], "deployed": p["deployed"]}
+    profiles_data = [
+        {"name": p["name"], "running": p["running"], "deployed": p["deployed"], "url": stream_url(p["name"])}
         for p in profiles
-    ])
-    toast_token = TOAST_SECRET if TOAST_SECRET and TOAST_SECRET != DEFAULT_SECRET_PLACEHOLDER else ""
+    ]
     return render_template_string(DASHBOARD_HTML, profiles=profiles,
-                                   profiles_json=profiles_json, toast_token=toast_token)
+                                   profiles_data=profiles_data, stream_url=stream_url)
 
 @app.route("/api/profiles")
 def api_profiles():
-    return jsonify(get_profiles())
+    return jsonify([{k: v for k, v in p.items() if k not in ("vnc_pw", "ip")} for p in get_profiles()])
 
 @app.route("/api/container/<name>/<action>", methods=["POST"])
-@require_auth
 def api_container(name, action):
     if action not in ("start", "stop", "restart"):
         return jsonify({"ok": False, "error": "invalid action"}), 400
@@ -1157,7 +1266,6 @@ def api_container(name, action):
     return jsonify(result)
 
 @app.route("/api/control/<name>/screenshot", methods=["GET"])
-@require_auth
 def api_control_screenshot(name):
     p, err = require_running_profile(name)
     if err:
@@ -1169,7 +1277,6 @@ def api_control_screenshot(name):
     return Response(png_bytes, mimetype="image/png")
 
 @app.route("/api/control/<name>/move", methods=["POST"])
-@require_auth
 def api_control_move(name):
     p, err = require_running_profile(name)
     if err:
@@ -1185,7 +1292,6 @@ def api_control_move(name):
     return jsonify({"ok": True})
 
 @app.route("/api/control/<name>/click", methods=["POST"])
-@require_auth
 def api_control_click(name):
     p, err = require_running_profile(name)
     if err:
@@ -1204,7 +1310,6 @@ def api_control_click(name):
     return jsonify({"ok": True})
 
 @app.route("/api/control/<name>/type", methods=["POST"])
-@require_auth
 def api_control_type(name):
     p, err = require_running_profile(name)
     if err:
@@ -1219,7 +1324,6 @@ def api_control_type(name):
     return jsonify({"ok": True})
 
 @app.route("/api/control/<name>/keypress", methods=["POST"])
-@require_auth
 def api_control_keypress(name):
     p, err = require_running_profile(name)
     if err:
@@ -1234,4 +1338,6 @@ def api_control_keypress(name):
     return jsonify({"ok": True})
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8080, debug=False, threaded=True)
+    from waitress import serve
+    check_config()
+    serve(app, host="0.0.0.0", port=8080, threads=16)
