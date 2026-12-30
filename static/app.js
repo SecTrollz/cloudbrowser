@@ -118,14 +118,16 @@
   const screen = $(".screen");
   if (!screen) return;
   const { name, url, kind } = screen.dataset, wait = $(".wait"), frame = $("iframe");
-  const ended = (why) => { frame.remove(); wait.hidden = false; $("p", wait).textContent = why; $("a", wait).hidden = false; };
+  const ended = (why) => { wait.dataset.over = "1"; frame.remove(); wait.hidden = false; $("p", wait).textContent = why; $("a", wait).hidden = false; };
   (async () => {
-    for (let i = 0; i < 40; i++) {
+    const giveUp = Date.now() + 300000, slow = Date.now() + 8000;
+    while (Date.now() < giveUp && !wait.dataset.over) {
       const r = await fetch(`/p/${name}/ready`, { credentials: "same-origin" }).catch(() => null);
       if (r && r.ok && !r.redirected) { frame.src = url; frame.hidden = false; wait.hidden = true; frame.focus(); return; }
+      if (Date.now() > slow) $("p", wait).textContent = "Starting your browser. This can take a minute or two.";
       await new Promise((done) => setTimeout(done, 1500));
     }
-    ended("The browser isn't answering. Go back and try again.");
+    if (!wait.dataset.over) ended("The browser isn't answering. Go back and try again.");
   })();
   document.addEventListener("over", () => ended("Time's up. This browser has ended."));
   $("#full")?.addEventListener("click", () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()));

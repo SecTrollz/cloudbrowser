@@ -33,7 +33,8 @@ from accounts import Problem
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
-client = docker.from_env()
+FARGATE = os.environ.get("TOAST_BACKEND") == "fargate"  # customers only, no saved profiles
+client = None if FARGATE else docker.from_env()
 
 COMPOSE_FILE = os.path.join(os.path.dirname(__file__), "docker-compose.yml")
 CAPTURE_DIR = os.path.join(os.path.dirname(__file__), "proxy-runtime")
@@ -259,6 +260,8 @@ def get_compose_browser_services():
 def get_profiles():
     """Combine live Docker containers with profiles only defined in docker-compose.yml
     so undeployed profiles show up instead of silently disappearing."""
+    if FARGATE:
+        return []
     profiles = []
     deployed_names = set()
     try:
@@ -389,6 +392,7 @@ def end_browser(sid, unused=None):
             if row["role"] != "owner" and left > 0:
                 accounts.post(c, row["user_id"], left, "unused time", "end:" + sid)
     _stream_cache.pop(sid, None)
+    _warming.pop(sid, None)
     launcher("DELETE", "/sessions/" + sid)  # if this fails, the housekeeper tries again
 
 
@@ -424,6 +428,8 @@ def launch():
         end_browser(sid, unused=seconds or 0)
         raise Problem("The browser could not start. Your time was not used.", 502)
     now = time.time()  # the clock starts once the browser exists
+    if made.get("state") == "starting":
+        _warming[sid] = (now, now)
     accounts.run("UPDATE browsers SET status='open', ip=?, started=?, ends=? WHERE id=? AND status='starting'",
                  made["ip"], now, now + seconds if seconds else None, sid)
     return jsonify(ok=True, next=f"/live/{sid}")
@@ -470,7 +476,29 @@ def profile_timer(name):
     return jsonify(ok=True, left=int(t["ends"] - time.time()) if t else None)
 
 
+# Fargate browsers take a minute or two to start. Nobody pays for that wait.
+_warming, WARM_LIMIT = {}, 300  # id: (when it began, when its clock was last put back)
+
+
+def hold_clocks(states):
+    now = time.time()
+    for sid in {s for s, state in states.items() if state == "starting"} | set(_warming):
+        began, last = _warming.get(sid, (now, now))
+        if sid not in states and now - last < 30:
+            continue  # just made, so not in AWS's list yet
+        accounts.run("UPDATE browsers SET started=started+?, ends=ends+? WHERE id=? AND status='open'", now - last, now - last, sid)
+        if states.get(sid) == "starting":
+            _warming[sid] = (began, now)
+        else:
+            _warming.pop(sid, None)
+        if sid not in states or (states[sid] == "starting" and now - began > WARM_LIMIT):
+            end_browser(sid)  # it never started, so all the time goes back
+
+
 def housekeeping():
+    running = launcher("GET", "/sessions")
+    if running is not None:
+        hold_clocks(running)
     now = time.time()
     for b in accounts.rows("SELECT id FROM browsers WHERE status='open' AND ends <= ?", now):
         end_browser(b["id"])
@@ -478,10 +506,9 @@ def housekeeping():
         p = get_profile_by_name(t["profile"])
         if not p or not p["running"] or container_action(p["container"], "stop")["ok"]:
             accounts.run("DELETE FROM timers WHERE profile=?", t["profile"])
-    running = launcher("GET", "/sessions")
     if running is not None:
         for b in accounts.rows("SELECT id,status,started,ends FROM browsers WHERE status IN ('starting','open')"):
-            died = b["status"] == "open" and running.get(b["id"]) != "running" and now - b["started"] > 30
+            died = b["status"] == "open" and running.get(b["id"]) not in ("running", "starting") and now - b["started"] > 30
             stuck = b["status"] == "starting" and now - b["started"] > 180
             if died or stuck:
                 end_browser(b["id"])
@@ -986,4 +1013,5 @@ if __name__ == "__main__":
     check_config()
     accounts.init(OWNER_EMAIL, PASSWORD_HASH)
     threading.Thread(target=housekeeper, daemon=True).start()
-    serve(app, host="0.0.0.0", port=8080, threads=32)
+    host, _, port = os.environ.get("TOAST_LISTEN", "0.0.0.0:8080").partition(":")
+    serve(app, host=host, port=int(port), threads=32)

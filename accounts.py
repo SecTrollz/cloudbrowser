@@ -25,7 +25,13 @@ import requests
 
 import auth
 
+# On Fargate a setting that isn't filled in yet arrives as "unset".
+for _name in [k for k, v in os.environ.items() if v == "unset"]:
+    del os.environ[_name]
+
 DB_PATH = os.environ.get("TOAST_DB", "/data/cloudbrowser.db")
+# WAL doesn't work on network storage, which is what Fargate has.
+JOURNAL = "DELETE" if os.environ.get("TOAST_DB_JOURNAL") == "DELETE" else "WAL"
 HOUR = 3600
 DAY = 24 * HOUR
 LOGIN_CHOICES = {HOUR: "1 hour", 8 * HOUR: "8 hours", DAY: "1 day"}
@@ -84,7 +90,7 @@ def db():
         conn = sqlite3.connect(DB_PATH, isolation_level=None, timeout=15)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(f"PRAGMA journal_mode={JOURNAL}")
         _local.conn, _local.path = conn, DB_PATH
     return conn
 

@@ -11,7 +11,7 @@ It's built on [KasmVNC](https://github.com/kasmtech/KasmVNC) and [Kasm's browser
 
 ## Install
 
-This needs a server of its own. It can't run on AWS Fargate, which doesn't allow the Docker and firewall access that keeps customers apart.
+This is for running it on your own server. To run the customer site on AWS instead, see [On AWS Fargate](#on-aws-fargate).
 
 You need Linux, Docker with Compose v2, about 4 GB of disk per browser type, and 2 GB of memory per open browser.
 
@@ -177,3 +177,17 @@ pytest                    # accounts, time, payments and access rules
 ```
 
 `tests/test_stack.py` also checks a running stack. See the top of that file.
+
+## On AWS Fargate
+
+`fargate/customers.py` sets up the customer site as one CloudFormation stack, `cloud-browser-customers`, in its own network. It has no saved profiles. Each open browser is its own Fargate task, which AWS runs on its own virtual machine and deletes afterwards.
+
+- **Site task:** the dashboard, launcher, gateway and tunnel. It's always on, and nothing can connect to it from outside. It can start and stop customers' browsers and has no other rights over AWS.
+- **Browser tasks:** only the site can connect to them. They have no AWS rights, keep no logs, and can only reach the web, so nobody can send email spam from them.
+- **Accounts, time and payments** are on encrypted storage with daily backups. Deleting the stack doesn't delete them.
+- **Passwords and keys** are encrypted in Parameter Store under `/cloud-browser-customers/`. One that isn't set up yet holds the word `unset`. After changing one, restart the site: ECS > `cloud-browser-customers` > `site` > Update > Force new deployment.
+- A browser takes a minute or two to start. That wait doesn't use up anyone's time.
+
+    python fargate/customers.py <image tag> <address> <price_id:hours,...>
+
+Add `off` to the end to stop the site and its running costs. End open browsers first, because nothing else will stop them while the site is off.

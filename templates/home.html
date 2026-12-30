@@ -10,7 +10,7 @@
 {% if browsers %}<div class="tiles">{% for b in browsers %}<button class="tile" type="button" data-browser="{{ b }}" data-title="{{ NAMES[b] }}"><span class="letter" aria-hidden="true">{{ NAMES[b][0] }}</span><b>{{ NAMES[b] }}</b></button>{% endfor %}</div>
 {% else %}<p>No browsers are available right now.{% if is_owner %} Run <code>./toast.sh pull</code> on the server.{% endif %}</p>{% endif %}
 </div></section>
-{% if is_owner %}<section class="alt"><div class="wrap"><h2>Saved profiles</h2><p class="muted">These keep their logins and history. Only you can see them.</p><div class="cards">
+{% if is_owner and profiles %}<section class="alt"><div class="wrap"><h2>Saved profiles</h2><p class="muted">These keep their logins and history. Only you can see them.</p><div class="cards">
 {% for p in profiles %}<div class="card"><h3>{{ p.name|capitalize }}</h3><p class="muted">{{ NAMES.get(p.browser, p.browser) }}{% if p.deployed %}, {{ p.lang }}, {{ p.tz }}{% endif %}</p>
   {% for w in p.watched %}<p class="warn">Traffic capture is on: {{ w }}.</p>{% endfor %}
   {% if not p.deployed %}<p>Not created yet. Run <code>{{ p.deploy_cmd }}</code></p>

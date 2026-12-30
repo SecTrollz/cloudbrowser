@@ -234,6 +234,8 @@ services:
       - ./gateway/default.conf.template:/etc/nginx/templates/conf.d/default.conf.template:ro
     environment:
       - TOAST_HOSTNAME=${TOAST_HOSTNAME:-browser.byteswamp.com}
+      - TOAST_DASHBOARD=172.21.0.2:8080
+      - TOAST_TUNNEL_FROM=172.21.0.4
       - MODSEC_RULE_ENGINE=${TOAST_WAF_MODE:-On}
       - BLOCKING_PARANOIA=1
       # Rule hits and the request line only. The image's default also logs
