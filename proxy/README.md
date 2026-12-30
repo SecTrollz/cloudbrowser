@@ -1,5 +1,9 @@
 # Traffic capture wiring (handibot integration)
 
+Off unless you turn it on. It only applies to the owner's saved profiles, never to
+customers' browsers. While it's on for a profile, the site's Browsers and System
+pages say so.
+
 Two tiers - see `~/repos/handibot`'s README "Traffic capture and rule
 enforcement" for the full picture. This file covers only the cloudbrowser
 side of each.

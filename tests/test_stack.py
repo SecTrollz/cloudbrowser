@@ -1,26 +1,32 @@
 """End-to-end checks against a running stack. Skipped unless it's told how to
 log in:
 
-    TOAST_TEST_PASSWORD=... TOAST_TEST_SECRET=... TOAST_TEST_PROFILE=dev \
+    TOAST_TEST_EMAIL=... TOAST_TEST_PASSWORD=... TOAST_TEST_SECRET=... \
+        TOAST_TEST_PROFILE=dev TOAST_TEST_BROWSER=chromium \
         pytest tests/test_stack.py
 
-The wrong-password test runs last and locks this machine out for 15 minutes.
+The owner's account must have no passkey, since this logs in with the password
+alone. It starts and ends one throwaway browser. The wrong-password test runs last and locks this machine out for 15 minutes.
 Restart the dashboard to clear that.
 """
 
 import asyncio
 import os
+import socket
 import subprocess
+import time
 
 import pytest
 import requests
 
+EMAIL = os.environ.get("TOAST_TEST_EMAIL")
 PASSWORD = os.environ.get("TOAST_TEST_PASSWORD")
 SECRET = os.environ.get("TOAST_TEST_SECRET")
 PROFILE = os.environ.get("TOAST_TEST_PROFILE", "dev")
+BROWSER = os.environ.get("TOAST_TEST_BROWSER", "chromium")
 GW = "http://127.0.0.1:8081"
 DASH = "http://127.0.0.1:8080"
-pytestmark = pytest.mark.skipif(not (PASSWORD and SECRET), reason="no running stack")
+pytestmark = pytest.mark.skipif(not (EMAIL and PASSWORD and SECRET), reason="no running stack")
 
 
 def get(path, base=GW, **kw):
@@ -28,14 +34,14 @@ def get(path, base=GW, **kw):
 
 
 def log_in(password=None):
-    return requests.post(GW + "/login", data={"password": password or PASSWORD},
-                         allow_redirects=False, timeout=15)
+    return requests.post(GW + "/login", data={"email": EMAIL, "password": password or PASSWORD},
+                         headers={"X-Toast": "1"}, allow_redirects=False, timeout=15)
 
 
 @pytest.fixture(scope="module")
 def cookie():
     r = log_in()
-    assert r.status_code == 302, r.text
+    assert r.status_code == 200 and r.json()["next"] == "/", r.text
     header = r.headers["Set-Cookie"]
     assert "HttpOnly" in header and "Secure" in header and "SameSite=Lax" in header
     # Sent by hand: requests won't send a Secure cookie over http://.
@@ -43,7 +49,7 @@ def cookie():
 
 
 @pytest.mark.parametrize("path", [
-    "/", "/api/profiles", f"/p/{PROFILE}/", f"/p/{PROFILE}/websockify",
+    "/account", "/time", "/system", "/api/profiles", f"/p/{PROFILE}/", f"/p/{PROFILE}/websockify",
     f"/p/{PROFILE}/dist/main.bundle.js", f"/p/{PROFILE}/Downloads/Downloads/", "/nope"])
 def test_nothing_without_login(path):
     r = get(path)
@@ -53,12 +59,12 @@ def test_nothing_without_login(path):
 
 
 def test_made_up_cookie_is_refused():
-    assert get("/", headers={"Cookie": "toast_session=x"}).status_code == 302
+    assert get("/account", headers={"Cookie": "toast_session=x"}).status_code == 302
 
 
 def test_dashboard_leaks_no_secrets(cookie):
     r = get("/", headers=cookie)
-    assert r.status_code == 200 and "Browser Profiles" in r.text
+    assert r.status_code == 200 and "Saved profiles" in r.text
     env = subprocess.run(["docker", "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}",
                           f"toast_{PROFILE}"], capture_output=True, text=True, check=True).stdout
     vnc = next(line.split("=", 1)[1] for line in env.splitlines() if line.startswith("VNC_PW="))
@@ -130,7 +136,7 @@ def test_waf_blocks_attacks(path):
 
 
 def test_waf_checks_the_login_form_apart_from_the_password():
-    r = requests.post(GW + "/login", data={"user": "' OR 1=1-- "}, allow_redirects=False, timeout=15)
+    r = requests.post(GW + "/login", data={"user": "' OR 1=1-- "}, headers={"X-Toast": "1"}, allow_redirects=False, timeout=15)
     assert r.status_code == 403
 
 
@@ -161,6 +167,52 @@ def test_docker_proxy_refuses_create_and_exec():
     assert out == ["403", "403"]
 
 
+@pytest.fixture(scope="module")
+def throwaway(cookie):
+    h = {**cookie, "X-Toast": "1"}
+    r = requests.post(GW + "/api/browsers", headers=h, data={"browser": BROWSER, "minutes": 10}, timeout=90)
+    assert r.status_code == 200, r.text
+    sid = r.json()["next"].split("/")[-1]
+    yield sid
+    assert requests.post(f"{GW}/api/browsers/{sid}/end", headers=h, timeout=90).status_code == 200
+    assert not subprocess.run(["docker", "ps", "-aq", "--filter", f"name={sid}"], capture_output=True).stdout
+    assert not subprocess.run(["docker", "network", "ls", "-q", "--filter", f"name={sid}"], capture_output=True).stdout
+
+
+def test_throwaway_browser_opens_only_with_its_login(cookie, throwaway):
+    for _ in range(20):
+        r = get(f"/p/{throwaway}/", headers=cookie)
+        if r.status_code == 200:
+            break
+        time.sleep(1)
+    assert r.status_code == 200 and "noVNC" in r.text
+    assert get(f"/p/{throwaway}/").status_code == 302
+
+
+def test_throwaway_browser_is_locked_down(throwaway):
+    info = subprocess.run(["docker", "inspect", "-f", "{{.HostConfig.CapDrop}} {{.HostConfig.Memory}} {{.HostConfig.Binds}} "
+                           "{{.HostConfig.Privileged}} {{.Config.User}}", f"toast_s_{throwaway}"],
+                          capture_output=True, text=True).stdout.split()
+    assert info[0] == "[ALL]" and int(info[1]) > 0 and info[2:] == ["[]", "false", "1000"]
+
+
+def test_throwaway_browser_cannot_reach_the_server(throwaway):
+    """Against a port that is open, so "blocked" means blocked."""
+    with socket.create_server(("0.0.0.0", 0)) as server:
+        port = server.getsockname()[1]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("10.255.255.255", 1))  # sends nothing; finds this machine's own address
+            here = s.getsockname()[0]
+
+        def reaches(container, host, port):
+            return subprocess.run(["docker", "exec", container, "timeout", "3", "bash", "-c",
+                                   f"echo > /dev/tcp/{host}/{port}"], capture_output=True).returncode == 0
+        assert reaches(f"toast_{PROFILE}", here, port), "the check itself is broken"
+        assert not reaches(f"toast_s_{throwaway}", here, port)
+    for host, p in (("172.20.0.2", 8080), ("172.21.0.3", 8080), ("172.20.0.15", 6901), ("169.254.169.254", 80)):
+        assert not reaches(f"toast_s_{throwaway}", host, p), host
+
+
 def test_nothing_listens_publicly():
     ports = subprocess.run(["docker", "ps", "--filter", "name=toast_", "--format", "{{.Ports}}"],
                            capture_output=True, text=True).stdout
@@ -169,14 +221,14 @@ def test_nothing_listens_publicly():
 
 def test_logout_ends_the_session():
     c = {"Cookie": log_in().headers["Set-Cookie"].split(";")[0]}
-    assert get("/", headers=c).status_code == 200
+    assert get("/account", headers=c).status_code == 200
     requests.post(GW + "/logout", headers={**c, "X-Toast": "1"}, timeout=15)
-    assert get("/", headers=c).status_code == 302
+    assert get("/account", headers=c).status_code == 302
 
 
 def test_zz_guessing_gets_locked_out():
     codes = [log_in("wrong password").status_code for _ in range(7)]
-    assert 429 in codes and 302 not in codes
+    assert 429 in codes and 200 not in codes
     assert log_in().status_code == 429
     logs = subprocess.run("docker logs toast_gateway 2>&1; docker logs toast_dashboard 2>&1",
                           shell=True, capture_output=True, text=True).stdout

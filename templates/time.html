@@ -1,0 +1,15 @@
+{% extends "base.html" %}{% block title %}Time{% endblock %}
+{% block main %}<section><div class="wrap"><h1>Time</h1>
+{% if result == "paid" %}<p class="warn" role="status">Payment received. Your time was added.</p>{% elif result %}<p class="warn" role="status">Stripe hasn't confirmed this payment yet. Your time is added as soon as it does.</p>{% endif %}
+{% if is_owner %}<p>You're the owner, so your browsers don't use up time.</p>{% else %}<p class="lead">{{ balance|duration }} left</p>{% endif %}
+<h2>Buy time</h2>
+{% if test_mode and packs %}<p class="warn">Test mode. No real money moves.</p>{% endif %}
+<div class="cards">
+{% for p in packs %}<div class="card"><h3>{{ "%g"|format(p.hours) }} hours</h3><p class="price">{{ p.label }}</p>
+<form data-send="/time/checkout"><input type="hidden" name="price" value="{{ p.price }}"><button class="btn primary">Pay with Stripe</button><p class="msg" role="alert"></p></form></div>{% else %}<div class="card"><p>Nothing is for sale yet.</p></div>{% endfor %}
+<div class="card"><h3>Free time</h3><p class="muted">Watch ads to earn time. Not available yet.</p></div>
+</div></div></section>
+<section class="alt"><div class="wrap"><h2>History</h2>{% if ledger %}<div class="scroll"><table><thead><tr><th>When</th><th>What</th><th>Time</th></tr></thead><tbody>
+{% for l in ledger %}<tr><td>{{ l.created|day }}</td><td>{{ l.reason|capitalize }}</td><td>{{ "+" if l.seconds > 0 else "-" }}{{ l.seconds|abs|duration }}</td></tr>{% endfor %}
+</tbody></table></div>{% else %}<p class="muted">Nothing yet.</p>{% endif %}</div></section>
+{% endblock %}

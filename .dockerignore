@@ -1,0 +1,7 @@
+.env*
+.git
+data
+backups
+profiles
+proxy
+tests

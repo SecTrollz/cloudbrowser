@@ -1,8 +1,7 @@
-# ╔═══════════════════════════════════════════════════════╗
-# ║           TOAST BROWSER — Single User Stack           ║
-# ║  Isolated, fingerprint-separated browser profiles     ║
-# ║  Built on KasmVNC open source streaming technology    ║
-# ╚═══════════════════════════════════════════════════════╝
+# ByteSwamp Cloud Browser.
+#   - Your saved profiles: the browser_* services below. Only the owner sees them.
+#   - Throwaway browsers: made by the launcher when someone starts one, and
+#     deleted when their time ends. They aren't listed here.
 #
 # Reaching it:
 #   - From the internet: only through Cloudflare Tunnel -> gateway, which runs
@@ -40,19 +39,19 @@ networks:
     internal: true
 
 volumes:
+  accounts:
   profile_work:
   profile_personal:
   profile_research:
   profile_social:
   profile_banking:
   profile_dev:
-  dashboard_data:
 
 services:
 
-  # ─────────────────────────────────────────────
-  # Dashboard — The control panel UI
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # Dashboard - The control panel UI
+  # ---------------------------------------------
   dashboard:
     build:
       context: .
@@ -64,16 +63,36 @@ services:
       # For handibot and scripts on this machine, using TOAST_SECRET.
       - "127.0.0.1:8080:8080"
     volumes:
-      - dashboard_data:/data
-      - ./profiles:/profiles:ro
+      # Accounts, time and payments. Back it up: ./toast.sh backup
+      - accounts:/data
       - ./docker-compose.yml:/app/docker-compose.yml:ro
+      # Only so the System page can say when traffic capture is on.
+      - ./proxy/runtime:/app/proxy-runtime:ro
     environment:
       - TOAST_SECRET=${TOAST_SECRET:?run ./setup.sh first}
       - TOAST_PASSWORD_HASH=${TOAST_PASSWORD_HASH:?run ./toast.sh set-password first}
+      - TOAST_OWNER_EMAIL=${TOAST_OWNER_EMAIL:?add your email to .env}
+      - TOAST_LAUNCHER_TOKEN=${TOAST_LAUNCHER_TOKEN:?run ./setup.sh first}
       - TOAST_TRUSTED_GATEWAY=172.21.0.3
+      - TOAST_MAX_HOURS=${TOAST_MAX_HOURS:-168}
+      - TOAST_MAX_BROWSERS=${TOAST_MAX_BROWSERS:-4}
+      - TOAST_BROWSERS_PER_CUSTOMER=${TOAST_BROWSERS_PER_CUSTOMER:-1}
+      - TOAST_STRIPE_KEY=${TOAST_STRIPE_KEY:-}
+      - TOAST_STRIPE_WEBHOOK_SECRET=${TOAST_STRIPE_WEBHOOK_SECRET:-}
+      - TOAST_STRIPE_PRICES=${TOAST_STRIPE_PRICES:-}
+      - TOAST_SMTP_HOST=${TOAST_SMTP_HOST:-}
+      - TOAST_SMTP_PORT=${TOAST_SMTP_PORT:-465}
+      - TOAST_SMTP_USER=${TOAST_SMTP_USER:-}
+      - TOAST_SMTP_PASSWORD=${TOAST_SMTP_PASSWORD:-}
+      - TOAST_MAIL_FROM=${TOAST_MAIL_FROM:-}
+      - TWILIO_SID=${TWILIO_SID:-}
+      - TWILIO_TOKEN=${TWILIO_TOKEN:-}
+      - TWILIO_FROM=${TWILIO_FROM:-}
+      - TOAST_SMS_PER_DAY=${TOAST_SMS_PER_DAY:-100}
       - DOCKER_HOST=tcp://docker_proxy:2375
     depends_on:
       - docker_proxy
+      - launcher
     read_only: true
     tmpfs:
       - /tmp
@@ -89,11 +108,11 @@ services:
     labels:
       - "toast.role=dashboard"
 
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   # The dashboard's narrow door to Docker: look at containers, and start,
   # stop or restart them. It can't create any, run commands in them, or
   # touch the host.
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   docker_proxy:
     image: tecnativa/docker-socket-proxy@sha256:db498882be4d6725fecebfe4654e69738ace919c783702d7116dd650aeeda57a
     container_name: toast_docker_proxy
@@ -110,9 +129,56 @@ services:
     networks:
       - control_net
 
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # Makes and deletes throwaway browsers, from a fixed list and nothing else
+  # (launcher.py). It holds the Docker socket, so it sits on a network with no
+  # internet and only answers the dashboard.
+  # ---------------------------------------------
+  launcher:
+    image: toast-dashboard
+    container_name: toast_launcher
+    restart: unless-stopped
+    command: ["python", "launcher.py"]
+    user: root
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      - TOAST_LAUNCHER_TOKEN=${TOAST_LAUNCHER_TOKEN:?run ./setup.sh first}
+      - TOAST_SESSION_TAG=${TOAST_SESSION_TAG:-1.18.0}
+      - TOAST_SESSION_MEMORY=${TOAST_SESSION_MEMORY:-2g}
+      - TOAST_SESSION_CPUS=${TOAST_SESSION_CPUS:-2}
+    depends_on:
+      session_firewall:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    # Only to open the socket, which belongs to root's docker group.
+    cap_add: [DAC_OVERRIDE]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - control_net
+
+  # ---------------------------------------------
+  # Keeps throwaway browsers off this server, its local network and the other
+  # containers. The launcher won't start until these rules are in place.
+  # ---------------------------------------------
+  session_firewall:
+    build: ./firewall
+    image: toast-firewall
+    container_name: toast_session_firewall
+    restart: unless-stopped
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    security_opt:
+      - no-new-privileges:true
+
+  # ---------------------------------------------
   # Gateway: OWASP Core Rule Set WAF, rate limits, login check
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   gateway:
     image: owasp/modsecurity-crs@sha256:9b03c9dc266f944e2383c8ed7d941ad02493cdc931b254122925d54e0861c76d
     container_name: toast_gateway
@@ -130,6 +196,12 @@ services:
       # Rule hits and the request line only. The image's default also logs
       # cookies and form bodies, which would include the login password.
       - MODSEC_AUDIT_LOG_PARTS=AHZ
+    # The image's own check looks for HTTPS on 8443, which isn't used here.
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
     security_opt:
       - no-new-privileges:true
     networks:
@@ -138,11 +210,11 @@ services:
       edge_net:
         ipv4_address: 172.21.0.3
 
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   # Cloudflare Tunnel. Connects outwards, so the server needs no open ports.
   # Start with: docker compose --profile tunnel up -d
   # In Cloudflare, point the hostname at http://172.21.0.3:8080
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   cloudflared:
     image: cloudflare/cloudflared:2026.12.2
     container_name: toast_cloudflared
@@ -156,11 +228,13 @@ services:
     security_opt:
       - no-new-privileges:true
     networks:
-      - edge_net
+      edge_net:
+        # Fixed, so it can't take the dashboard's or gateway's address after a reboot.
+        ipv4_address: 172.21.0.4
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Work — Chrome, professional persona
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # PROFILE: Work - Chrome, professional persona
+  # ---------------------------------------------
   browser_work:
     image: kasmweb/chrome:1.16.0
     container_name: toast_work
@@ -191,13 +265,11 @@ services:
       - "toast.role=browser"
       - "toast.profile=work"
       - "toast.browser=chrome"
-      - "toast.color=#3B82F6"
-      - "toast.icon=💼"
       - "toast.port=6901"
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Personal — Firefox, home persona
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # PROFILE: Personal - Firefox, home persona
+  # ---------------------------------------------
   browser_personal:
     image: kasmweb/firefox:1.16.0
     container_name: toast_personal
@@ -227,17 +299,15 @@ services:
       - "toast.role=browser"
       - "toast.profile=personal"
       - "toast.browser=firefox"
-      - "toast.color=#F97316"
-      - "toast.icon=🏠"
       - "toast.port=6902"
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Research — Tor Browser, anonymous
+  # ---------------------------------------------
+  # PROFILE: Research - Tor Browser, anonymous
   # Deliberately NOT routed through handibot's CA/mitmproxy fallback -
   # forcing a forward proxy on top of Tor's own circuit routing conflicts
   # with the point of this profile and could weaken its anonymity. See
   # ./proxy/README.md "Why browser_research is excluded".
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   browser_research:
     image: kasmweb/tor-browser:1.16.0
     container_name: toast_research
@@ -262,13 +332,11 @@ services:
       - "toast.role=browser"
       - "toast.profile=research"
       - "toast.browser=tor"
-      - "toast.color=#8B5CF6"
-      - "toast.icon=🔬"
       - "toast.port=6903"
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Social — Chrome, social media
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # PROFILE: Social - Chrome, social media
+  # ---------------------------------------------
   browser_social:
     image: kasmweb/chrome:1.16.0
     container_name: toast_social
@@ -298,13 +366,11 @@ services:
       - "toast.role=browser"
       - "toast.profile=social"
       - "toast.browser=chrome"
-      - "toast.color=#EC4899"
-      - "toast.icon=📱"
       - "toast.port=6904"
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Banking — Firefox, financial
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # PROFILE: Banking - Firefox, financial
+  # ---------------------------------------------
   browser_banking:
     image: kasmweb/firefox:1.16.0
     container_name: toast_banking
@@ -334,13 +400,11 @@ services:
       - "toast.role=browser"
       - "toast.profile=banking"
       - "toast.browser=firefox"
-      - "toast.color=#10B981"
-      - "toast.icon=🏦"
       - "toast.port=6905"
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Dev — Chromium, development
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # PROFILE: Dev - Chromium, development
+  # ---------------------------------------------
   browser_dev:
     image: kasmweb/chromium:1.16.0
     container_name: toast_dev
@@ -370,6 +434,4 @@ services:
       - "toast.role=browser"
       - "toast.profile=dev"
       - "toast.browser=chromium"
-      - "toast.color=#BE721B"
-      - "toast.icon=🍞"
       - "toast.port=6906"

@@ -1,0 +1,28 @@
+{% extends "base.html" %}{% from "_minutes.html" import choices %}{% block title %}Browsers{% endblock %}
+{% block main %}
+{% if mine %}<section><div class="wrap"><h2>Open now</h2><div class="cards">
+{% for b in mine %}<div class="card"><h3>{{ NAMES[b.browser] }}</h3>
+  {% if b.status == "starting" %}<p class="state">Starting</p>{% elif b.ends %}<p class="clock" data-left="{{ [b.ends - now, 0]|max|int }}"></p>{% else %}<p class="state on">No time limit</p>{% endif %}
+  <div class="actions">{% if b.status == "open" %}<a class="btn primary" href="/live/{{ b.id }}">Open</a><button class="btn" type="button" data-post="/api/browsers/{{ b.id }}/end" data-confirm="End this browser? Everything in it is deleted.">End</button>{% endif %}</div></div>{% endfor %}
+</div></div></section>{% endif %}
+<section><div class="wrap"><div class="head"><h1>Browsers</h1>{% if not is_owner %}<span class="balance">{{ balance|duration }} left <a class="textlink" href="/time">Add time</a></span>{% endif %}</div>
+<p class="muted">Each one starts empty and is deleted when it ends.</p>
+{% if browsers %}<div class="tiles">{% for b in browsers %}<button class="tile" type="button" data-browser="{{ b }}" data-title="{{ NAMES[b] }}"><span class="letter" aria-hidden="true">{{ NAMES[b][0] }}</span><b>{{ NAMES[b] }}</b></button>{% endfor %}</div>
+{% else %}<p>No browsers are available right now.{% if is_owner %} Run <code>./toast.sh pull</code> on the server.{% endif %}</p>{% endif %}
+</div></section>
+{% if is_owner %}<section class="alt"><div class="wrap"><h2>Saved profiles</h2><p class="muted">These keep their logins and history. Only you can see them.</p><div class="cards">
+{% for p in profiles %}<div class="card"><h3>{{ p.name|capitalize }}</h3><p class="muted">{{ NAMES.get(p.browser, p.browser) }}{% if p.deployed %}, {{ p.lang }}, {{ p.tz }}{% endif %}</p>
+  {% for w in p.watched %}<p class="warn">Traffic capture is on: {{ w }}.</p>{% endfor %}
+  {% if not p.deployed %}<p>Not created yet. Run <code>{{ p.deploy_cmd }}</code></p>
+  {% else %}<p class="state {{ 'on' if p.running }}">{{ "Running" if p.running else "Stopped" }}</p>
+  {% if p.running and p.name in timers %}<p class="clock" data-left="{{ [timers[p.name] - now, 0]|max|int }}"></p>{% endif %}
+  <div class="actions">{% if p.running %}<a class="btn primary" href="/live/{{ p.name }}">Open</a><button class="btn" type="button" data-post="/api/container/{{ p.container }}/stop">Stop</button><button class="btn" type="button" data-post="/api/container/{{ p.container }}/restart">Restart</button>
+  {% else %}<button class="btn" type="button" data-post="/api/container/{{ p.container }}/start">Start</button>{% endif %}</div>{% endif %}</div>{% endfor %}
+</div></div></section>{% endif %}
+<dialog id="start" aria-labelledby="start-title"><form data-send="/api/browsers"><h2 id="start-title">Start</h2><input type="hidden" name="browser">
+  <label for="minutes">How many minutes?</label>
+  {{ choices([(30, "30 min"), (60, "1 hour"), (120, "2 hours"), (240, "4 hours"), (480, "8 hours"), (1440, "1 day")]) }}
+  <input id="minutes" name="minutes" type="number" min="{{ 0 if is_owner else 10 }}" max="{{ max_minutes }}" value="{{ user.minutes }}" required>
+  <p class="muted">{% if is_owner %}Enter 0 for no limit. {% else %}You have {{ balance|duration }}. {% endif %}You can add more later.</p>
+  <button class="btn primary">Start</button><button class="btn" type="button" data-close>Cancel</button><p class="msg" role="alert"></p></form></dialog>
+{% endblock %}

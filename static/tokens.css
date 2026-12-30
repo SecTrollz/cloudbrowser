@@ -1,0 +1,41 @@
+/* ==========================================================================
+   ByteSwamp theme: the ONE source of truth for how every site looks.
+   Sites never define colors, type sizes or glass. They only lay things out
+   (sites/<id>/layout.css) using the tokens and primitives below.
+
+   Rules this file encodes:
+   - Glass is for controls (nav, menus, dock, toggles). Content is solid.
+   - Corners nest: inner radius = outer radius - padding.
+   - Three type sizes only: --t1 display, --t2 20px, --t3 16px.
+   - Green (--green) marks the single next action per screen. Everything
+     else is grey, black and white.
+   - One motion moment per page, spring ~250ms, off for reduced motion.
+   ========================================================================== */
+:root{
+  --green:#6ec979; --on-green:#08200d;
+  --bg:#ffffff; --bg2:#f5f6f5; --card:#ffffff; --text:#151715; --muted:#5f665f;
+  --edge:rgba(0,0,0,.1); --glass:rgba(255,255,255,.66); --hl:rgba(255,255,255,.9); --shadow:0 8px 32px rgba(20,30,20,.08);
+  --inv-bg:#151715; --inv-text:#ffffff; --tint:rgba(255,255,255,.28);
+  --t1:clamp(40px,6.45vw,88px); --t2:20px; --t3:16px;
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Display","SF Pro Text","Helvetica Neue",Helvetica,Arial,sans-serif;
+  --shadow-soft:0 8px 32px #00000008;
+  --edge-inv:rgba(128,128,128,.4);
+  --toggle-off:#858585; --toggle-on:#484848; --knob:#fff; --knob-shadow:0 2px 6px rgba(0,0,0,.3);
+  color-scheme:light dark;
+  box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    --bg:#0d0e0d; --bg2:#131513; --card:#171917; --text:#f3f5f3; --muted:#a4aba5;
+    --edge:rgba(255,255,255,.13); --glass:rgba(34,37,34,.58); --hl:rgba(255,255,255,.18); --shadow:0 12px 40px rgba(0,0,0,.5);
+    --inv-bg:#f3f5f3; --inv-text:#0d0e0d; --tint:rgba(0,0,0,.3);
+  }
+}
+:root[data-theme="light"]{color-scheme:light}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#0d0e0d; --bg2:#131513; --card:#171917; --text:#f3f5f3; --muted:#a4aba5;
+  --edge:rgba(255,255,255,.13); --glass:rgba(34,37,34,.58); --hl:rgba(255,255,255,.18); --shadow:0 12px 40px rgba(0,0,0,.5);
+  --inv-bg:#f3f5f3; --inv-text:#0d0e0d; --tint:rgba(0,0,0,.3);
+}
+:root{--shine:rgba(255,255,255,.5);--mobile-title:clamp(40px,12vw,80px);--r12:12px;--r16:16px;--r20:20px;--r22:22px;--r24:24px;--r28:28px;--r36:36px;--r50:50%;--r999:999px;}

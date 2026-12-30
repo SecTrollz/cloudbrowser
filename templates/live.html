@@ -1,0 +1,25 @@
+{% extends "base.html" %}{% from "_minutes.html" import choices %}{% block title %}{{ title }}{% endblock %}{% block body_class %}live{% endblock %}
+{% block body %}
+<nav class="livebar" aria-label="Browser controls">
+  <a class="btn" href="/">Back</a>
+  {% for id, label in others %}<a class="btn" data-switch href="/live/{{ id }}"{% if id == name %} aria-current="page"{% endif %}>{{ label }}</a>{% endfor %}
+  <span class="grow"></span>
+  {% if left is not none %}<span class="clock" data-left="{{ left }}" role="timer"></span>{% else %}<span class="muted">No time limit</span>{% endif %}
+  {% if kind == "profile" or left is not none %}<button class="btn" type="button" id="more">{{ "Add time" if left is not none else "Set a time limit" }}</button>{% endif %}
+  <button class="btn" type="button" id="full">Full screen</button>
+  {% if kind == "browser" %}<button class="btn" type="button" data-post="/api/browsers/{{ name }}/end" data-confirm="End this browser? Everything in it is deleted.">End</button>{% endif %}
+</nav>
+<div class="screen" data-name="{{ name }}" data-kind="{{ kind }}" data-url="{{ url }}">
+  <div class="wait"><div><p role="status">Connecting</p><a class="btn" href="/" hidden>Back to browsers</a></div></div>
+  <iframe title="{{ title }}" allow="clipboard-read; clipboard-write; fullscreen" hidden></iframe>
+</div>
+<dialog id="add-time" aria-labelledby="add-title"><form data-send="{{ '/api/browsers/' ~ name ~ '/time' if kind == 'browser' else '/api/timer/' ~ name }}">
+  <h2 id="add-title">{{ "Add time" if left is not none else "Set a time limit" }}</h2>
+  <label for="more-minutes">How many minutes?</label>
+  {{ choices([(15, "15 min"), (30, "30 min"), (60, "1 hour"), (120, "2 hours"), (240, "4 hours"), (480, "8 hours")]) }}
+  <input id="more-minutes" name="{{ 'add' if kind == 'profile' and left is not none else 'minutes' }}" type="number" min="1" value="30" required>
+  <button class="btn primary">{{ "Add" if left is not none else "Set" }}</button><button class="btn" type="button" data-close>Cancel</button><p class="msg" role="alert"></p>
+</form>
+{% if kind == "profile" and left is not none %}<form data-send="/api/timer/{{ name }}"><input type="hidden" name="minutes" value="0"><button class="btn">Remove the limit</button><p class="msg" role="alert"></p></form>{% endif %}
+</dialog>
+{% endblock %}

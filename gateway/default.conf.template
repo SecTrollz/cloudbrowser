@@ -10,7 +10,17 @@ map $http_upgrade $connection_upgrade {
     ''      '';
 }
 
-limit_req_zone $binary_remote_addr zone=login:1m rate=10r/m;
+# Login attempts are counted apart from the other password forms, equally strictly.
+map $uri $limited_login {
+    /login  $binary_remote_addr;
+    default "";
+}
+map $uri $limited_form {
+    /login  "";
+    default $binary_remote_addr;
+}
+limit_req_zone $limited_login zone=login:1m rate=10r/m;
+limit_req_zone $limited_form zone=forms:1m rate=10r/m;
 limit_req_zone $binary_remote_addr zone=site:2m rate=30r/s;
 limit_req_status 429;
 
@@ -51,18 +61,26 @@ server {
         proxy_pass http://172.21.0.2:8080;
     }
 
-    location = /login {
+    # Every form with a password in it. A strong password can look like an
+    # attack, so the WAF checks everything except the password's own text.
+    location ~ ^/(login|signup|reset|passkey/options|account/(password|delete|passkey/remove))$ {
         limit_req zone=login burst=5 nodelay;
-        # A strong password can look like an attack, so the WAF checks
-        # everything about a login except the password's own text.
+        limit_req zone=forms burst=5 nodelay;
         modsecurity_rules '
-            SecRule REQUEST_METHOD "@streq POST" "id:10001,phase:1,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:password"
+            SecRule REQUEST_METHOD "@streq POST" "id:10001,phase:1,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:password,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:new_password"
         ';
         proxy_pass http://172.21.0.2:8080;
     }
 
-    # Runs before every /p/ request. Answers 204 only for a logged-in owner
-    # and a running profile.
+    # Stripe's own messages. The dashboard checks Stripe's signature on each
+    # one, and the WAF would trip over their contents.
+    location = /stripe/webhook {
+        modsecurity off;
+        proxy_pass http://172.21.0.2:8080;
+    }
+
+    # Runs before every /p/ request. Answers 204 only when the visitor is
+    # logged in and this browser is theirs.
     location = /_stream_auth {
         internal;
         modsecurity off;
@@ -119,8 +137,9 @@ SecResponseBodyAccess Off';
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         proxy_buffering off;
-        proxy_read_timeout 1h;
-        proxy_send_timeout 1h;
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 24h;
+        proxy_send_timeout 24h;
         proxy_pass https://$toast_upstream/$rest$is_args$args;
     }
 

@@ -1,0 +1,18 @@
+{% extends "base.html" %}{% block body_class %}landing{% endblock %}
+{% block main %}
+<section><div class="wrap hero"><div>
+  <h1>Cloud Browser</h1>
+  <p class="lead">A browser that runs on our server. You see the screen, and web pages never run on your device.</p>
+  <div class="cta">{% if open %}<a class="btn primary lg" href="/signup">Sign up</a>{% endif %}<a class="btn lg" href="/login">Log in</a></div>
+</div><img class="logo-tile" src="/static/mascot-mark.png" alt=""></div></section>
+<section class="alt"><div class="wrap"><h2>How it works</h2><div class="cards">
+  <div class="card"><h3>Pick a browser</h3><p class="muted">{% if browsers %}{% for b in browsers %}{{ NAMES[b] }}{{ ", " if not loop.last }}{% endfor %}.{% else %}Chrome, Firefox and more.{% endif %}</p></div>
+  <div class="card"><h3>Set your time</h3><p class="muted">Choose how long it runs. Add more while you use it. Time you don't use goes back to your balance.</p></div>
+  <div class="card"><h3>Deleted when it ends</h3><p class="muted">Each browser starts empty. Its history, cookies and downloads are deleted with it.</p></div>
+</div></div></section>
+<section><div class="wrap"><h2>Time</h2><div class="cards">
+  {% for p in packs %}<div class="card"><h3>{{ "%g"|format(p.hours) }} hours</h3><p class="price">{{ p.label }}</p><p class="muted">One payment. No subscription.</p></div>{% endfor %}
+  <div class="card"><h3>Free time</h3><p class="muted">Watch ads to earn time. Not available yet.</p></div>
+</div></div></section>
+
+{% endblock %}

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Toast Browser management CLI
+# ByteSwamp Cloud Browser: run it from the server.
 set -e
+cd "$(dirname "$0")"
 
 BOLD="\033[1m"; GREEN="\033[0;32m"; CYAN="\033[0;36m"
 YELLOW="\033[0;33m"; RED="\033[0;31m"; RESET="\033[0m"
@@ -9,13 +10,14 @@ PROFILES=(work personal research social banking dev)
 
 usage() {
 cat << EOF
-${BOLD}Toast Browser CLI${RESET}
+${BOLD}Cloud Browser${RESET}
 
 Usage: ./toast.sh <command> [profile]
 
 Commands:
-  up              Start all profiles
-  down            Stop all profiles
+  up              Start everything
+  down            Stop everything, and end customers' browsers
+  pull            Download the browsers
   start <name>    Start a specific profile
   stop <name>     Stop a specific profile
   restart <name>  Restart a specific profile
@@ -23,23 +25,24 @@ Commands:
   logs <name>     Tail logs for a profile
   nuke <name>     Destroy a profile's volume (wipes all data!)
   open <name>     Open a profile in your browser
-  add <name>      Scaffold a new profile in docker-compose.yml
-  set-password    Choose a new password for the login page
+  set-password    Choose a new owner password
+  reset-passkeys <email>   Remove an account's passkeys, if they're lost
+  backup          Save accounts, time and payments to ./backups
   help            Show this message
 
 Profiles: ${PROFILES[*]}
 
 Examples:
   ./toast.sh start work
-  ./toast.sh nuke research   # fresh fingerprint
+  ./toast.sh nuke research   # wipe it and start fresh
   ./toast.sh open banking
 EOF
 }
 
 status() {
-  echo -e "\n${BOLD}Toast Browser — Container Status${RESET}\n"
+  echo -e "\n${BOLD}Saved profiles${RESET}\n"
   printf "  %-15s %-12s %-8s %s\n" "PROFILE" "STATUS" "PORT" "BROWSER"
-  printf "  %-15s %-12s %-8s %s\n" "───────" "──────" "────" "───────"
+  printf "  %-15s %-12s %-8s %s\n" "-------" "------" "----" "-------"
 
   docker ps -a --filter "label=toast.role=browser" \
     --format "{{.Names}}\t{{.Status}}\t{{.Label \"toast.port\"}}\t{{.Label \"toast.browser\"}}" | \
@@ -73,12 +76,35 @@ set_password() {
   grep -v '^TOAST_PASSWORD_HASH=' .env > .env.new
   echo "$line" >> .env.new
   chmod 600 .env.new && mv .env.new .env
-  echo -e "${GREEN}✓ Password saved. Run ./toast.sh up to apply it.${RESET}"
+  echo -e "${GREEN}Password saved. Run ./toast.sh up to apply it.${RESET}"
+}
+
+pull() {
+  local tag browser
+  tag=$(grep -s '^TOAST_SESSION_TAG=' .env | cut -d= -f2) || true
+  for browser in chrome firefox chromium tor-browser; do docker pull -q "kasmweb/$browser:1.16.0"; done
+  for browser in ${TOAST_PULL:-chrome firefox brave edge chromium vivaldi tor-browser}; do
+    docker pull -q "kasmweb/$browser:${tag:-1.18.0}"
+  done
+}
+
+down() {
+  # Ends customers' browsers first and gives back their unused time.
+  docker exec toast_dashboard python app.py end-all || echo "The dashboard isn't running, so customers' browsers were left alone."
+  docker compose down
+}
+
+backup() {
+  local file
+  file="backups/cloudbrowser-$(date -u +%Y%m%dT%H%M%SZ).db"
+  mkdir -p backups && chmod 700 backups
+  (umask 077 && docker exec toast_dashboard python accounts.py backup > "$file")
+  echo "Saved $file. It holds customers' details, so keep it private."
 }
 
 nuke_profile() {
   local name="$1"
-  echo -e "${RED}${BOLD}⚠  WARNING: This will permanently destroy all data for '$name'${RESET}"
+  echo -e "${RED}${BOLD}This will permanently destroy all data for '$name'${RESET}"
   read -p "   Type the profile name to confirm: " confirm
   if [ "$confirm" != "$name" ]; then
     echo "Aborted."; exit 0
@@ -90,12 +116,15 @@ nuke_profile() {
   if [ -n "$volumes" ] && ! docker volume rm $volumes; then
     echo -e "${RED}Could not remove the data for '$name'. It has NOT been wiped.${RESET}"; exit 1
   fi
-  echo -e "${GREEN}✓ Profile '$name' nuked. Fresh fingerprint on next start.${RESET}"
+  echo -e "${GREEN}'$name' was wiped. It starts fresh next time.${RESET}"
 }
 
 case "${1:-help}" in
   up)       docker compose up -d ;;
-  down)     docker compose down ;;
+  down)     down ;;
+  pull)     pull ;;
+  backup)   backup ;;
+  reset-passkeys) docker exec toast_dashboard python accounts.py reset-passkeys "${2:?'Email required'}" ;;
   start)    docker compose start "browser_${2:?'Profile name required'}" ;;
   stop)     docker compose stop "browser_${2:?'Profile name required'}" ;;
   restart)  docker compose restart "browser_${2:?'Profile name required'}" ;;
