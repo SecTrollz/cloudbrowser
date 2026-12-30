@@ -1,6 +1,9 @@
 import os
+import sys
 
-import fargate_mode as fm
+sys.path.append(os.path.dirname(os.path.dirname(__file__)))
+
+import fargate_mode as fm  # noqa: E402
 
 
 def test_counts_only_open_views():
