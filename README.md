@@ -191,3 +191,12 @@ pytest                    # accounts, time, payments and access rules
     python fargate/customers.py <image tag> <address> <price_id:hours,...>
 
 Add `off` to the end to stop the site and its running costs. End open browsers first, because nothing else will stop them while the site is off.
+
+## The owner's private browser
+
+`private-browser/` is the separate one-person version that runs at mybrowser.byteswamp.com. It has its own password, no customer accounts, and saved profiles. One profile runs at a time, as one Fargate task.
+
+- It switches off after 15 minutes with nobody watching, or 4 hours at most.
+- The first visit asks you to choose the password.
+- Its start page is a Cloudflare Worker, kept in the ByteSwamp repository at `workers/owner-browser`.
+- Build both images from inside `private-browser/`: `docker build .` and `docker build -f fargate/gateway.Dockerfile .`
