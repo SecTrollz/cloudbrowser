@@ -323,12 +323,31 @@ def test_deleting_an_account_removes_it(world):
     assert post(owner(), "/account/delete", password=OWNER_PW).status_code == 409
 
 
+def test_owner_needs_a_passkey_at_the_public_address(world):
+    c = client()
+    public = {"base_url": "https://browser.example.com"}
+    r = c.post("/login", data={"email": OWNER, "password": OWNER_PW}, headers=H, **public)
+    assert r.json["next"] == "/verify"
+    assert c.get("/system", **public).headers["Location"] == "/verify"
+    assert c.get("/internal/stream-auth/banking", headers={"X-Toast-Gateway": "1"}, **public).status_code == 403
+
+
+def test_logins_end(world):
+    c, uid = customer()
+    assert c.get("/account").status_code == 200
+    accounts.run("UPDATE logins SET used=used-3700 WHERE user_id=?", uid)  # an hour away, by default
+    assert c.get("/account").status_code == 302
+    o = owner()
+    accounts.run("UPDATE logins SET created=created-?", 12 * 3600 + 1)
+    assert o.get("/account").status_code == 302
+
+
 # ---- payments ----
 
 @pytest.fixture
 def shop(world, monkeypatch):
     s = NS(paid=False, made=[])
-    monkeypatch.setattr(payments, "KEY", "sk_test_x")
+    monkeypatch.setattr(payments, "KEY", "rk_live_x")
     monkeypatch.setattr(payments, "HOURS", {"price_1": 10.0})
     monkeypatch.setattr(payments, "WEBHOOK_SECRET", "whsec_x")
     monkeypatch.setitem(payments._cache, "at", 0.0)
@@ -345,11 +364,26 @@ def shop(world, monkeypatch):
     return s
 
 
-def hook(event_type, obj, secret="whsec_x"):
-    body = json.dumps({"id": "evt_1", "object": "event", "type": event_type, "data": {"object": obj}})
+def hook(event_type, obj, secret="whsec_x", live=True):
+    body = json.dumps({"id": "evt_1", "object": "event", "type": event_type, "livemode": live, "data": {"object": obj}})
     t = int(time.time())
     sig = hmac.new(secret.encode(), f"{t}.{body}".encode(), hashlib.sha256).hexdigest()
     return client().post("/stripe/webhook", data=body, headers={"Stripe-Signature": f"t={t},v1={sig}"})
+
+
+def test_only_the_release_accounts_restricted_key_is_accepted(shop, monkeypatch):
+    for key, fine in (("", True), ("rk_live_x", True), ("sk_live_x", False), ("sk_test_x", False), ("rk_test_x", False)):
+        monkeypatch.setattr(payments, "KEY", key)
+        assert (payments.key_problem() is None) == fine, key
+    monkeypatch.setattr(payments, "KEY", "rk_live_x")
+    assert hook("checkout.session.completed", {"id": "cs_test_1", "object": "checkout.session"}, live=False).status_code == 400
+
+
+def test_this_server_cannot_change_the_stripe_account():
+    """It opens checkouts and reads. Nothing else is ever asked of Stripe."""
+    with open(payments.__file__) as f:
+        calls = set(re.findall(r"_client\(\)\.v1\.([a-z_.]+)\(", f.read()))
+    assert calls == {"prices.retrieve", "checkout.sessions.create", "checkout.sessions.retrieve"}
 
 
 def test_paying_adds_time_exactly_once(shop):

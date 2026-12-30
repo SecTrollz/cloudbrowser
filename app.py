@@ -73,6 +73,8 @@ def check_config():
         problems.append("TOAST_OWNER_EMAIL must be your email address")
     if len(LAUNCHER_TOKEN) < 32:
         problems.append("TOAST_LAUNCHER_TOKEN must be a random string of 32+ characters")
+    if payments.key_problem():
+        problems.append(payments.key_problem())
     if problems:
         sys.exit("Not starting:\n  - " + "\n  - ".join(problems))
 
@@ -126,7 +128,7 @@ def gatekeeper():
         return refuse(401, "login required", "/login")
     if request.endpoint in STARTED:
         return None
-    if accounts.next_step(g.user, g.login):
+    if next_step(g.user, g.login):
         return refuse(403, "finish verifying your account", "/verify")
     if request.endpoint in MEMBER or g.user["role"] == "owner":
         return None
@@ -184,6 +186,10 @@ def confirm_password():
         raise Problem("Wrong password.", 403)
 
 
+def next_step(user, login):
+    return accounts.next_step(user, login, public=request.host.split(":")[0] not in ("localhost", "127.0.0.1"))
+
+
 def duration(seconds):
     seconds = max(int(seconds), 0)
     h, m = seconds // 3600, seconds % 3600 // 60
@@ -198,7 +204,7 @@ app.jinja_env.globals.update(NAMES=NAMES)
 @app.context_processor
 def page_context():
     user = getattr(g, "user", None)
-    inside = bool(user and not accounts.next_step(user, g.login))
+    inside = bool(user and not next_step(user, g.login))
     return {"user": user if inside else None, "half_user": user, "is_owner": inside and user["role"] == "owner"}
 
 
@@ -504,7 +510,7 @@ def housekeeper():
 def log_in(user_id):
     token = accounts.start_login(user_id, request.headers.get("User-Agent", ""))
     user, login = accounts.find_login(token)
-    resp = jsonify(ok=True, next="/verify" if accounts.next_step(user, login) else "/")
+    resp = jsonify(ok=True, next="/verify" if next_step(user, login) else "/")
     resp.set_cookie(SESSION_COOKIE, token, httponly=True, secure=COOKIE_SECURE, samesite="Lax", max_age=accounts.LOGIN_MAX)
     return resp
 
@@ -592,7 +598,7 @@ def logout():
 
 @app.route("/verify")
 def verify():
-    step = accounts.next_step(g.user, g.login)
+    step = next_step(g.user, g.login)
     return render_template("verify.html", step=step) if step else redirect("/")
 
 
@@ -613,7 +619,7 @@ def verify_send():
 
 @app.route("/verify/code", methods=["POST"])
 def verify_code():
-    kind = accounts.next_step(g.user, g.login)
+    kind = next_step(g.user, g.login)
     if kind not in ("email", "phone"):
         raise Problem("Nothing to verify.", 409)
     accounts.check_code(g.user, kind, form("code"))
@@ -626,7 +632,7 @@ def verify_code():
 
 @app.route("/passkey/options", methods=["POST"])
 def passkey_options():
-    step, uid, rp = accounts.next_step(g.user, g.login), g.user["id"], request.host.split(":")[0]
+    step, uid, rp = next_step(g.user, g.login), g.user["id"], request.host.split(":")[0]
     keys = [wa.PublicKeyCredentialDescriptor(id=webauthn.base64url_to_bytes(k["id"]))
             for k in accounts.rows("SELECT id FROM passkeys WHERE user_id=?", uid)]
     if step == "use-passkey":
@@ -648,7 +654,7 @@ def passkey_options():
 
 @app.route("/passkey/finish", methods=["POST"])
 def passkey_finish():
-    step, uid = accounts.next_step(g.user, g.login), g.user["id"]
+    step, uid = next_step(g.user, g.login), g.user["id"]
     want = dict(expected_rp_id=request.host.split(":")[0], expected_origin=origin(), require_user_verification=True)
     credential = request.get_json(silent=True)
     if not isinstance(credential, dict):
@@ -837,7 +843,7 @@ def home():
     if not g.user:
         return render_template("landing.html", packs=payments.packs(),
                                browsers=catalog(), open=accounts.signup_open())
-    if accounts.next_step(g.user, g.login):
+    if next_step(g.user, g.login):
         return redirect("/verify")
     owner = g.user["role"] == "owner"
     return render_template(

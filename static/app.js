@@ -121,7 +121,7 @@
   const ended = (why) => { frame.remove(); wait.hidden = false; $("p", wait).textContent = why; $("a", wait).hidden = false; };
   (async () => {
     for (let i = 0; i < 40; i++) {
-      const r = await fetch(url, { credentials: "same-origin" }).catch(() => null);
+      const r = await fetch(`/p/${name}/ready`, { credentials: "same-origin" }).catch(() => null);
       if (r && r.ok && !r.redirected) { frame.src = url; frame.hidden = false; wait.hidden = true; frame.focus(); return; }
       await new Promise((done) => setTimeout(done, 1500));
     }

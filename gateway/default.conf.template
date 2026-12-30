@@ -35,8 +35,8 @@ server {
     listen 8080;
     server_name ${TOAST_HOSTNAME} localhost 127.0.0.1;
 
-    # Only cloudflared's network may tell us the visitor's real address.
-    set_real_ip_from 172.21.0.0/24;
+    # Only cloudflared may tell us the visitor's real address.
+    set_real_ip_from 172.21.0.4;
     real_ip_header CF-Connecting-IP;
 
     absolute_redirect off;
@@ -76,6 +76,8 @@ server {
     # one, and the WAF would trip over their contents.
     location = /stripe/webhook {
         modsecurity off;
+        limit_except POST { deny all; }
+        client_max_body_size 256k;
         proxy_pass http://172.21.0.2:8080;
     }
 
@@ -86,13 +88,14 @@ server {
         modsecurity off;
         proxy_pass http://172.21.0.2:8080/internal/stream-auth/$profile;
         proxy_pass_request_body off;
+        proxy_set_header Host $host;
         proxy_set_header Content-Length "";
         proxy_set_header Authorization "";
         proxy_set_header X-Toast-Gateway "1";
         proxy_set_header X-Real-IP $remote_addr;
     }
 
-    # Files a profile downloaded could be hostile web pages. Always save
+    # Files a browser downloaded could be hostile web pages. Always save
     # them, never open them as part of this site.
     location ~* ^/p/(?<profile>[a-z0-9_-]+)/(?<rest>.*downloads.*)$ {
         auth_request /_stream_auth;
@@ -102,30 +105,38 @@ server {
 
         proxy_hide_header Content-Type;
         proxy_hide_header Content-Disposition;
+        proxy_hide_header Set-Cookie;
+        proxy_hide_header Clear-Site-Data;
+        proxy_hide_header Location;
         add_header Content-Type "application/octet-stream" always;
         add_header Content-Disposition "attachment" always;
         add_header Content-Security-Policy "sandbox; default-src 'none'" always;
         add_header X-Content-Type-Options "nosniff" always;
 
+        proxy_ssl_verify off;
         proxy_set_header Host $toast_upstream;
         proxy_set_header Authorization $toast_authorization;
         proxy_set_header Cookie "";
         proxy_pass https://$toast_upstream/$rest$is_args$args;
     }
 
-    # Live view of a profile.
-    location ~ ^/p/(?<profile>[a-z0-9_-]+)/(?<rest>.*)$ {
+    # The live picture, keyboard and mouse: the only thing besides downloads
+    # that comes from the browser itself. Anything that isn't a WebSocket is
+    # refused, so a browser that's been broken into can't answer with a page.
+    location ~ ^/p/(?<profile>[a-z0-9_-]+)/websockify$ {
+        if ($http_upgrade !~* "^websocket$") { return 400; }
         auth_request /_stream_auth;
         auth_request_set $toast_upstream $upstream_http_x_toast_upstream;
         auth_request_set $toast_authorization $upstream_http_x_toast_authorization;
-        # Page images and video, not form input: skip reading the bodies.
+        # Video, not form input: skip reading the bodies.
         modsecurity_rules 'SecRequestBodyAccess Off
 SecResponseBodyAccess Off';
 
-        # This site, and handibot's page on the owner's own machine.
-        add_header Content-Security-Policy "frame-ancestors 'self' http://localhost:8000" always;
+        proxy_hide_header Set-Cookie;
+        proxy_hide_header Clear-Site-Data;
+        proxy_hide_header Location;
+        add_header Content-Security-Policy "sandbox; default-src 'none'" always;
         add_header X-Content-Type-Options "nosniff" always;
-        add_header Referrer-Policy "no-referrer" always;
 
         # The container's certificate is self-signed and this hop never
         # leaves the machine.
@@ -140,7 +151,49 @@ SecResponseBodyAccess Off';
         proxy_connect_timeout 5s;
         proxy_read_timeout 24h;
         proxy_send_timeout 24h;
-        proxy_pass https://$toast_upstream/$rest$is_args$args;
+        proxy_pass https://$toast_upstream/websockify$is_args$args;
+    }
+
+    # Is the browser up yet? The page only looks at the status. The body is
+    # marked as a file to save, so it can't run as part of this site.
+    location ~ ^/p/(?<profile>[a-z0-9_-]+)/ready$ {
+        auth_request /_stream_auth;
+        auth_request_set $toast_upstream $upstream_http_x_toast_upstream;
+        auth_request_set $toast_authorization $upstream_http_x_toast_authorization;
+
+        modsecurity_rules 'SecResponseBodyAccess Off';
+
+        proxy_hide_header Content-Type;
+        proxy_hide_header Content-Disposition;
+        proxy_hide_header Set-Cookie;
+        proxy_hide_header Clear-Site-Data;
+        proxy_hide_header Location;
+        add_header Content-Type "application/octet-stream" always;
+        add_header Content-Disposition "attachment" always;
+        add_header Content-Security-Policy "sandbox; default-src 'none'" always;
+        add_header X-Content-Type-Options "nosniff" always;
+
+        proxy_ssl_verify off;
+        proxy_set_header Host $toast_upstream;
+        proxy_set_header Authorization $toast_authorization;
+        proxy_set_header Cookie "";
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 5s;
+        proxy_pass https://$toast_upstream/;
+    }
+
+    # The live view's page and scripts: our own copy, never the browser's.
+    location ~ ^/p/(?<profile>[a-z0-9_-]+)/(?<rest>.*)$ {
+        auth_request /_stream_auth;
+        modsecurity_rules 'SecResponseBodyAccess Off';
+        rewrite "^(/p/[a-z0-9_-]+/)$" $1index.html last;
+        alias /viewer/$rest;
+
+        # This site, and handibot's page on the owner's own machine.
+        add_header Content-Security-Policy "frame-ancestors 'self' http://localhost:8000; object-src 'none'; base-uri 'none'" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "no-referrer" always;
+        add_header Cache-Control "no-cache" always;
     }
 
     error_page 401 = @login;

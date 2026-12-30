@@ -31,8 +31,8 @@ fi
 
 # ---- Build ----
 echo "Building..."
-docker build -q -t toast-dashboard . >/dev/null
-docker build -q -t toast-firewall firewall >/dev/null
+docker build -q --pull -t toast-dashboard . >/dev/null
+docker build -q --pull -t toast-firewall firewall >/dev/null
 grep -q '^TOAST_PASSWORD_HASH=scrypt:' .env || ./toast.sh set-password
 
 # ---- Browsers ----

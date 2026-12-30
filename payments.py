@@ -37,6 +37,14 @@ def ready():
     return bool(KEY and HOURS)
 
 
+def key_problem():
+    """Only the release account's restricted key. One of those can't change
+    prices, products, payouts or settings, so neither can this server."""
+    if KEY and not KEY.startswith("rk_live_") and not os.environ.get("TOAST_STRIPE_API"):
+        return "TOAST_STRIPE_KEY must be a live restricted key (rk_live_...), not a full or test key"
+    return None
+
+
 def test_mode():
     return "_test_" in KEY
 
@@ -150,6 +158,8 @@ def webhook(payload, signature):
         event = stripe.Webhook.construct_event(payload, signature, WEBHOOK_SECRET)
     except (ValueError, stripe.SignatureVerificationError):
         raise Problem("Bad signature.", 400)
+    if not getattr(event, "livemode", False) and not test_mode():
+        raise Problem("Test events aren't accepted.", 400)
     thing = event.data.object
     if event.type in ("checkout.session.completed", "checkout.session.async_payment_succeeded", "checkout.session.expired"):
         settle(thing.id)

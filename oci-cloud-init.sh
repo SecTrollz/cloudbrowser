@@ -197,13 +197,7 @@ else
   echo ">>> User 'toast' already exists, ensured docker group membership"
 fi
 
-# Also add default cloud user to docker group (ubuntu / opc)
-for u in ubuntu opc ec2-user; do
-  if id "$u" &>/dev/null; then
-    usermod -aG docker "$u"
-    echo ">>> Added $u to docker group"
-  fi
-done
+# No other user joins the docker group: it is as powerful as root.
 
 # ---------------------------------------------------------------------
 # 6. Firewall configuration
@@ -221,9 +215,8 @@ if [[ "$OS_ID" == "ubuntu" ]]; then
   ufw default deny incoming
   ufw default allow outgoing
   ufw allow 22/tcp   comment "SSH"
-  # Allow Docker internal traffic
-  ufw allow in on docker0
-  ufw allow in on br-+
+  # Containers get no way in either, except saved profiles to handibot's proxy.
+  ufw allow in from 172.20.0.8/29 to 172.20.0.1 port 8889:8893 proto tcp
   ufw --force enable
   echo ">>> UFW configured"
 
@@ -232,8 +225,6 @@ elif [[ "$OS_ID" == "ol" || "$OS_ID" == "rhel" || "$OS_ID" == "centos" || "$OS_I
   systemctl enable firewalld
   systemctl start firewalld
   firewall-cmd --permanent --add-service=ssh
-  # Allow Docker masquerade
-  firewall-cmd --permanent --zone=trusted --add-interface=docker0
   firewall-cmd --reload
   echo ">>> firewalld configured"
 fi
@@ -261,6 +252,19 @@ net.ipv4.tcp_fin_timeout = 15
 # Shared memory - required for browser containers (shm_size: 512m)
 kernel.shmmax = 536870912
 kernel.shmall = 131072
+
+# Make kernel bugs harder to use from inside a container
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.unprivileged_bpf_disabled = 1
+kernel.yama.ptrace_scope = 1
+net.core.bpf_jit_harden = 2
+fs.protected_fifos = 2
+fs.protected_regular = 2
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv6.conf.all.accept_redirects = 0
 SYSCTL
 
 sysctl -p /etc/sysctl.d/99-toast-containers.conf
@@ -286,7 +290,7 @@ cat > /etc/systemd/system/docker.service.d/limits.conf << 'DLIMITS'
 [Service]
 LimitNOFILE=1048576
 LimitNPROC=infinity
-LimitCORE=infinity
+LimitCORE=0
 DLIMITS
 
 systemctl daemon-reload
@@ -401,10 +405,10 @@ RemainAfterExit=yes
 User=root
 ExecStart=/bin/bash -c '\
   for img in \
-    "kasmweb/chrome:1.16.0" \
-    "kasmweb/firefox:1.16.0" \
-    "kasmweb/chromium:1.16.0" \
-    "kasmweb/tor-browser:1.16.0"; do \
+    "kasmweb/chrome:1.18.0-rolling-weekly" \
+    "kasmweb/firefox:1.18.0-rolling-weekly" \
+    "kasmweb/chromium:1.18.0-rolling-weekly" \
+    "kasmweb/tor-browser:1.18.0-rolling-weekly"; do \
       echo "Pulling $img..." >> /var/log/toast-pull.log 2>&1; \
       docker pull "$img" >> /var/log/toast-pull.log 2>&1 || true; \
   done; \
@@ -435,18 +439,24 @@ echo ">>> Hostname set to toast-browser"
 # ---------------------------------------------------------------------
 echo ">>> Step 14: SSH hardening"
 
-# Disable password auth - key-only (OCI uses keys by default anyway)
-sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh/sshd_config
-sed -i 's/^#\?ChallengeResponseAuthentication.*/ChallengeResponseAuthentication no/' /etc/ssh/sshd_config
-sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
-sed -i 's/^#\?X11Forwarding.*/X11Forwarding no/' /etc/ssh/sshd_config
+# A file of its own, read before the others: cloud images ship one that would
+# otherwise win over /etc/ssh/sshd_config.
+mkdir -p /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/00-cloudbrowser.conf << 'SSHD'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+X11Forwarding no
+MaxAuthTries 3
+LoginGraceTime 30
+ClientAliveInterval 60
+ClientAliveCountMax 3
+SSHD
+grep -q '^Include /etc/ssh/sshd_config.d/' /etc/ssh/sshd_config || \
+  sed -i '1i Include /etc/ssh/sshd_config.d/*.conf' /etc/ssh/sshd_config
 
-# Add keep-alive to prevent OCI's idle connection drops
-grep -q "ClientAliveInterval" /etc/ssh/sshd_config || \
-  echo "ClientAliveInterval 60" >> /etc/ssh/sshd_config
-grep -q "ClientAliveCountMax" /etc/ssh/sshd_config || \
-  echo "ClientAliveCountMax 3" >> /etc/ssh/sshd_config
-
+mkdir -p /run/sshd
+sshd -t
 systemctl reload sshd || systemctl reload ssh
 echo ">>> SSH hardened (key-only, no root login)"
 

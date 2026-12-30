@@ -48,12 +48,18 @@ def cookie():
     return {"Cookie": header.split(";")[0]}
 
 
+def test_anyone_can_open_login_and_signup():
+    for path in ("/", "/login", "/signup", "/rules"):
+        assert get(path).status_code == 200, path
+
+
 @pytest.mark.parametrize("path", [
-    "/account", "/time", "/system", "/api/profiles", f"/p/{PROFILE}/", f"/p/{PROFILE}/websockify",
+    "/account", "/time", "/system", "/api/profiles", f"/p/{PROFILE}/", f"/p/{PROFILE}/websockify", f"/p/{PROFILE}/ready",
     f"/p/{PROFILE}/dist/main.bundle.js", f"/p/{PROFILE}/Downloads/Downloads/", "/nope"])
 def test_nothing_without_login(path):
     r = get(path)
-    assert r.status_code in (302, 401), (path, r.status_code)
+    # A plain visit to the video path is refused before the login check.
+    assert r.status_code in ((400,) if path.endswith("websockify") else (302, 401)), (path, r.status_code)
     if r.status_code == 302:
         assert r.headers["Location"] == "/login"
 
@@ -93,10 +99,10 @@ def test_live_stream_needs_login_then_connects(cookie):
 
 
 def test_downloads_are_never_rendered(cookie):
-    subprocess.run(["docker", "exec", f"toast_{PROFILE}", "sh", "-c",
+    subprocess.run(["docker", "exec", "-u", "1000", f"toast_{PROFILE}", "sh", "-c",
                     "mkdir -p ~/Downloads; echo '<script>1</script>' > ~/Downloads/toast-test.html"], check=True)
     r = get(f"/p/{PROFILE}/Downloads/Downloads/toast-test.html", headers=cookie)
-    subprocess.run(["docker", "exec", f"toast_{PROFILE}", "rm", "-f",
+    subprocess.run(["docker", "exec", "-u", "1000", f"toast_{PROFILE}", "rm", "-f",
                     "/home/kasm-user/Downloads/toast-test.html"], check=True)
     assert r.status_code == 200, r.status_code
     assert r.headers["Content-Disposition"] == "attachment"
@@ -196,7 +202,7 @@ def test_throwaway_browser_is_locked_down(throwaway):
     assert info[0] == "[ALL]" and int(info[1]) > 0 and info[2:] == ["[]", "false", "1000"]
 
 
-def test_throwaway_browser_cannot_reach_the_server(throwaway):
+def test_browsers_cannot_reach_the_server(throwaway):
     """Against a port that is open, so "blocked" means blocked."""
     with socket.create_server(("0.0.0.0", 0)) as server:
         port = server.getsockname()[1]
@@ -207,10 +213,42 @@ def test_throwaway_browser_cannot_reach_the_server(throwaway):
         def reaches(container, host, port):
             return subprocess.run(["docker", "exec", container, "timeout", "3", "bash", "-c",
                                    f"echo > /dev/tcp/{host}/{port}"], capture_output=True).returncode == 0
-        assert reaches(f"toast_{PROFILE}", here, port), "the check itself is broken"
-        assert not reaches(f"toast_s_{throwaway}", here, port)
-    for host, p in (("172.20.0.2", 8080), ("172.21.0.3", 8080), ("172.20.0.15", 6901), ("169.254.169.254", 80)):
+        control = subprocess.run(["docker", "exec", "toast_gateway", "curl", "-s", "-m", "3", f"telnet://{here}:{port}"],
+                                 capture_output=True, stdin=subprocess.DEVNULL).returncode
+        assert control != 7, "the check itself is broken"
+        for browser in (f"toast_s_{throwaway}", f"toast_{PROFILE}"):
+            assert not reaches(browser, here, port), browser
+            assert not reaches(browser, "172.20.0.1", port), browser
+            assert not reaches(browser, "169.254.169.254", 80), browser
+    for host, p in (("172.20.0.2", 8080), ("172.21.0.3", 8080), ("172.20.0.15", 6901)):
         assert not reaches(f"toast_s_{throwaway}", host, p), host
+
+
+def test_the_browser_itself_never_serves_a_page(cookie):
+    """The page and scripts are the gateway's copy. A plain visit to the one path that reaches the browser is refused."""
+    page = get(f"/p/{PROFILE}/", headers=cookie)
+    assert "noVNC" in page.text
+    ours = subprocess.run(["docker", "exec", "toast_gateway", "cat", "/viewer/index.html"], capture_output=True).stdout
+    assert page.content == ours
+    ready = get(f"/p/{PROFILE}/ready", headers=cookie)
+    assert ready.status_code == 200 and ready.headers["Content-Disposition"] == "attachment"
+    assert ready.headers["Content-Type"] == "application/octet-stream" and "sandbox" in ready.headers["Content-Security-Policy"]
+    r = get(f"/p/{PROFILE}/websockify", headers=cookie)
+    assert r.status_code == 400
+    assert get(f"/p/{PROFILE}/screen.html").status_code == 302  # login still needed
+    assert get(f"/p/{PROFILE}/../../etc/passwd", headers=cookie).status_code != 200
+
+
+def test_saved_profiles_are_locked_down():
+    info = subprocess.run(["docker", "inspect", "-f", "{{json .HostConfig.CapDrop}} {{json .HostConfig.CapAdd}} "
+                           "{{.HostConfig.Memory}} {{json .HostConfig.PortBindings}}", f"toast_{PROFILE}"],
+                          capture_output=True, text=True).stdout.split()
+    assert info[0] == '["ALL"]' and set(info[1].replace("CAP_", "").strip('[]').split(",")) == {'"SETGID"', '"SETUID"'}
+    assert int(info[2]) > 0 and info[3] in ("{}", "null")
+    # Nothing keeps running as root, and nothing keeps the two rights it started with.
+    status = subprocess.run(["docker", "exec", "-u", "0", f"toast_{PROFILE}", "sh", "-c",
+                             "grep -h -E '^(Uid|CapEff|CapPrm):' /proc/1/status"], capture_output=True, text=True).stdout.split()
+    assert status[1] == "1000" and status[status.index("CapPrm:") + 1] == status[status.index("CapEff:") + 1] == "0" * 16
 
 
 def test_nothing_listens_publicly():

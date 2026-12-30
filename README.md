@@ -19,11 +19,11 @@ cd cloudbrowser
 ./setup.sh
 ```
 
-Setup makes random secrets, asks for your email and a password, downloads the browsers and starts everything. Then open http://localhost:8081.
+Setup makes random secrets, asks for a password, downloads the browsers and starts everything. Then open http://localhost:8081.
 
 To download fewer browsers: `TOAST_PULL="chrome firefox" ./setup.sh`
 
-**Upgrading?** Run `./setup.sh` again. You now log in with your email as well as your password.
+**Upgrading?** Run `./setup.sh` again. You now log in with `TOAST_OWNER_EMAIL` as well as your password.
 
 ## Time
 
@@ -32,7 +32,7 @@ To download fewer browsers: `TOAST_PULL="chrome firefox" ./setup.sh`
 - Customers spend time from a balance. Unused time goes back when they end a browser early.
 - The owner doesn't spend time, and can choose no limit (0 minutes).
 - Saved profiles have no limit unless you set one.
-- Everyone chooses how long they stay logged in while away, from 1 hour to 30 days. A login never lasts more than 30 days.
+- Everyone chooses how long they stay logged in while away: 1 hour, 8 hours or 1 day. A login never lasts more than 7 days, or 12 hours for the owner.
 
 ## Accounts
 
@@ -41,9 +41,11 @@ Sign-up needs a verified email, a verified phone, a passkey and accepted rules, 
 - **Email**: any SMTP server that uses TLS on port 465.
 - **Texts**: a Twilio account. `TOAST_SMS_PER_DAY` caps the cost.
 
-Customers can change their password, manage passkeys, log out other devices, and download or delete their data. A stolen password isn't enough to log in, because a passkey is needed too. Add a passkey to your owner account as well, from the Account page.
+Customers can change their password, manage passkeys, log out other devices, and download or delete their data. A stolen password isn't enough to log in, because a passkey is needed too.
 
-Passkeys belong to one address. One made at `localhost` won't work at your public address.
+The owner needs a passkey as well at the public address, and is asked to make one at the first login there. Do that before anyone else can reach the site. On the server itself (localhost), a password is enough until you add one.
+
+Passkeys belong to one address, so make yours at `https://browser.byteswamp.com`, not at `localhost`. If you made it in the wrong place, run `./toast.sh reset-passkeys <email>`.
 
 Accounts, time and payments are in one SQLite database in the `accounts` Docker volume. Back it up with `./toast.sh backup`.
 
@@ -52,17 +54,21 @@ Accounts, time and payments are in one SQLite database in the `accounts` Docker 
 Customers buy blocks of time through Stripe Checkout. Card details go to Stripe, never to this server.
 
 1. In Stripe, make a product with a **one-time** price for each block of time.
-2. Make a [restricted key](https://dashboard.stripe.com/apikeys) that can write Checkout Sessions and read Prices.
+2. Make a live [restricted key](https://dashboard.stripe.com/apikeys) with Checkout Sessions: write and Prices: read, and nothing else.
 3. In `.env`, set `TOAST_STRIPE_KEY`, and list each price with its hours: `TOAST_STRIPE_PRICES=price_123:10,price_456:50`
 4. Run `./toast.sh up`. The System page shows whether it worked.
 
-Start with a test key. The Time page says "Test mode" while you use one.
+Only your live account's restricted key (`rk_live_...`) is accepted. The server won't start with a full key, which could change your whole Stripe account, or with a test key. It never makes or changes prices, products or settings: it opens checkouts, looks up whether they were paid, and reads prices.
 
-Time is added when Stripe confirms the payment. The server asks Stripe itself, so this works without a webhook. For refunds and disputes to take time back, add a webhook to `https://<your address>/stripe/webhook` with the events `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired`, `charge.refunded` and `charge.dispute.created`, and put its secret in `TOAST_STRIPE_WEBHOOK_SECRET`. If Cloudflare Access protects the site, that one path needs a Bypass policy. The server checks Stripe's signature on every message.
+Time is added when Stripe confirms the payment. The server asks Stripe itself, so this works without a webhook. For refunds and disputes to take time back, add a webhook to `https://browser.byteswamp.com/stripe/webhook` with the events `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.expired`, `charge.refunded` and `charge.dispute.created`, and put its secret in `TOAST_STRIPE_WEBHOOK_SECRET`. If Cloudflare Access protects the site, that one path needs a Bypass policy. The server checks Stripe's signature on every message.
 
 ## Free time from ads
 
 This isn't built yet. The front page and Time page say "Watch ads to earn time. Not available yet." and no ads are loaded. When there's an ad company that confirms an ad was watched, add the time with `accounts.post(...)`.
+
+## Updates
+
+Run `./toast.sh update` every week. An out-of-date browser is the likeliest way in. Kasm rebuilds these browsers weekly with the latest fixes, and this downloads them. It restarts saved profiles that changed, so close what you're doing first.
 
 ## Commands
 
@@ -72,6 +78,7 @@ This isn't built yet. The front page and Time page say "Watch ads to earn time. 
 ./toast.sh start | stop | restart | logs | open <profile>
 ./toast.sh nuke <profile>      Wipe a saved profile
 ./toast.sh pull                Download the browsers
+./toast.sh update              Get the latest security fixes
 ./toast.sh backup              Save accounts, time and payments
 ./toast.sh set-password        Choose a new owner password
 ./toast.sh reset-passkeys <email>
@@ -81,12 +88,12 @@ This isn't built yet. The front page and Time page say "Watch ads to earn time. 
 
 Use Cloudflare Tunnel, so the server needs no open ports.
 
-1. In Cloudflare Zero Trust, make an **Access application** for your hostname that allows only your email. Do this first, so the site is never public before you mean it to be.
-2. Make a **tunnel** and put its token in `.env` as `TUNNEL_TOKEN`. Set `TOAST_HOSTNAME` to your hostname.
-3. Route the hostname to `http://172.21.0.3:8080`.
+1. In Cloudflare Zero Trust, make an **Access application** for `browser.byteswamp.com` that allows only your email. Do this first, so the site is never public before you mean it to be.
+2. Make a **tunnel** and put its token in `.env` as `TUNNEL_TOKEN`. `TOAST_HOSTNAME` is already set to `browser.byteswamp.com`.
+3. Route `browser.byteswamp.com` to `http://172.21.0.3:8080`, the gateway. Don't use port 8080 on `127.0.0.1`: that's the dashboard itself, and it skips the web application firewall.
 4. Start it: `docker compose --profile tunnel up -d`
 
-While Access allows only you, customers can't reach the site. To open it to them, change the Access policy.
+While Access allows only you, nobody else can open login or sign-up. When you're ready, after you've added your own passkey: give the Access application a Bypass policy for everyone, and turn off "Protect with Access" on the tunnel's route. The site's own login and web application firewall still apply.
 
 ## How it fits together
 
@@ -117,23 +124,22 @@ To add one, copy a `browser_*` block in `docker-compose.yml`, give it an unused 
 ## Security
 
 - **Private by default.** The gateway checks the login on every request, live streams included. Each browser opens only for whoever started it. The owner can't open a customer's.
-- **Throwaway browsers are boxed in.** They have no special rights, limited memory and processors, and can reach the internet but not this server, its local network, other containers or cloud credentials.
+- **Browsers are boxed in.** Throwaway browsers have no special rights. Saved profiles keep only what they need to start. Both have limited memory, and can reach the internet but not this server, its local network, other containers or cloud credentials.
+- **Browsers can't run code on this site.** The live view's page and scripts are the server's own copy. Only the picture and downloads come from the browser, and downloads are always saved, never opened.
 - **Web application firewall.** The OWASP Core Rule Set, in blocking mode. If it blocks something it shouldn't, set `TOAST_WAF_MODE=DetectionOnly` while you read `docker logs toast_gateway`, then set it back.
 - **No public ports, and it won't start half-configured.**
 - **Nothing hidden.** handibot can be set up to read a saved profile's traffic (see `proxy/README.md`). It's off unless you turn it on, it never applies to customers' browsers, and if it's on, the Browsers and System pages say so.
 
 What it changes on the server:
 
-- `session_firewall` adds firewall rules for the address range `10.213.0.0/16`, which throwaway browsers use. They only block traffic, and they stay after `./toast.sh down` until the server restarts. If your own network uses that range, change it in `firewall/run.sh` and `launcher.py` before you start.
+- `session_firewall` adds firewall rules for `10.213.0.0/16` (throwaway browsers) and `172.20.0.8/29` (saved profiles). They only block traffic, and they stay after `./toast.sh down` until the server restarts. If your own network uses `10.213.x.x`, change it in `firewall/run.sh` and `launcher.py` before you start.
 - `launcher` can control Docker, which is as powerful as root on the server. That's why it has no internet access, answers only to the dashboard, and accepts nothing but a browser name from a fixed list.
 
 Known limits:
 
 - Customers' traffic leaves from your server's address, so complaints about what they do come to you.
 - Containers share the server's kernel, and Kasm runs Chrome-based browsers without their own sandbox. For paying strangers, use a server with nothing else on it, and keep it updated.
-- Saved profiles share one network with each other.
-- Saved profiles are pinned to Kasm 1.16.0, which is old. An old browser is the likeliest way in, so update them after checking they still start.
-- On AWS, require IMDSv2 with a hop limit of 1. It protects saved profiles too.
+- On AWS, also require IMDSv2 with a hop limit of 1.
 
 ## Automation Control API
 

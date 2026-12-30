@@ -18,6 +18,7 @@ Commands:
   up              Start everything
   down            Stop everything, and end customers' browsers
   pull            Download the browsers
+  update          Get the latest security fixes. Do this every week
   start <name>    Start a specific profile
   stop <name>     Stop a specific profile
   restart <name>  Restart a specific profile
@@ -41,19 +42,19 @@ EOF
 
 status() {
   echo -e "\n${BOLD}Saved profiles${RESET}\n"
-  printf "  %-15s %-12s %-8s %s\n" "PROFILE" "STATUS" "PORT" "BROWSER"
-  printf "  %-15s %-12s %-8s %s\n" "-------" "------" "----" "-------"
+  printf "  %-15s %-12s %s\n" "PROFILE" "STATUS" "BROWSER"
+  printf "  %-15s %-12s %s\n" "-------" "------" "-------"
 
   docker ps -a --filter "label=toast.role=browser" \
-    --format "{{.Names}}\t{{.Status}}\t{{.Label \"toast.port\"}}\t{{.Label \"toast.browser\"}}" | \
-  while IFS=$'\t' read -r name status port browser; do
+    --format "{{.Names}}\t{{.Status}}\t{{.Label \"toast.browser\"}}" | \
+  while IFS=$'\t' read -r name status browser; do
     profile=$(echo "$name" | sed 's/toast_//')
     if [[ "$status" == *"Up"* ]]; then
       color=$GREEN
     else
       color=$RED
     fi
-    printf "  %-15s ${color}%-12s${RESET} %-8s %s\n" "$profile" "${status:0:10}" ":$port" "$browser"
+    printf "  %-15s ${color}%-12s${RESET} %s\n" "$profile" "${status:0:10}" "$browser"
   done
   echo ""
 }
@@ -82,10 +83,19 @@ set_password() {
 pull() {
   local tag browser
   tag=$(grep -s '^TOAST_SESSION_TAG=' .env | cut -d= -f2) || true
-  for browser in chrome firefox chromium tor-browser; do docker pull -q "kasmweb/$browser:1.16.0"; done
+  # chrome, firefox, chromium and tor-browser are also used by your saved profiles.
   for browser in ${TOAST_PULL:-chrome firefox brave edge chromium vivaldi tor-browser}; do
-    docker pull -q "kasmweb/$browser:${tag:-1.18.0}"
+    docker pull -q "kasmweb/$browser:${tag:-1.18.0-rolling-weekly}"
   done
+}
+
+update() {
+  # Kasm rebuilds these browsers with the latest security fixes every week.
+  pull
+  docker build -q --pull -t toast-dashboard . >/dev/null
+  docker build -q --pull -t toast-firewall firewall >/dev/null
+  docker compose up -d
+  echo "Updated. Saved profiles that had an update were restarted."
 }
 
 down() {
@@ -123,6 +133,7 @@ case "${1:-help}" in
   up)       docker compose up -d ;;
   down)     down ;;
   pull)     pull ;;
+  update)   update ;;
   backup)   backup ;;
   reset-passkeys) docker exec toast_dashboard python accounts.py reset-passkeys "${2:?'Email required'}" ;;
   start)    docker compose start "browser_${2:?'Profile name required'}" ;;

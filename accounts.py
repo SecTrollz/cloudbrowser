@@ -28,8 +28,9 @@ import auth
 DB_PATH = os.environ.get("TOAST_DB", "/data/cloudbrowser.db")
 HOUR = 3600
 DAY = 24 * HOUR
-LOGIN_CHOICES = {HOUR: "1 hour", 8 * HOUR: "8 hours", DAY: "1 day", 7 * DAY: "7 days", 30 * DAY: "30 days"}
-LOGIN_MAX = 30 * DAY
+LOGIN_CHOICES = {HOUR: "1 hour", 8 * HOUR: "8 hours", DAY: "1 day"}
+LOGIN_MAX = 7 * DAY
+OWNER_LOGIN_MAX = 12 * HOUR
 CODE_LIFE, CODE_TRIES, CODE_GAP = 600, 5, 60
 SMS_PER_DAY = int(os.environ.get("TOAST_SMS_PER_DAY", "100"))
 
@@ -38,7 +39,7 @@ CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE COLLATE NOCASE, password TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'customer' CHECK (role IN ('owner','customer')),
   email_ok INTEGER NOT NULL DEFAULT 0, phone TEXT, phone_ok INTEGER NOT NULL DEFAULT 0, rules_at REAL,
-  stay INTEGER NOT NULL DEFAULT 86400, minutes INTEGER NOT NULL DEFAULT 60, created REAL NOT NULL);
+  stay INTEGER NOT NULL DEFAULT 3600, minutes INTEGER NOT NULL DEFAULT 60, created REAL NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_phone ON users(phone) WHERE phone_ok = 1;
 CREATE TABLE IF NOT EXISTS logins (
   key TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -285,15 +286,16 @@ def has_passkey(user_id):
     return bool(one("SELECT 1 FROM passkeys WHERE user_id=?", user_id))
 
 
-def next_step(user, login):
-    """What's left before this login may use the site, or None."""
+def next_step(user, login, public=True):
+    """What's left before this login may use the site, or None. The owner needs a
+    passkey too, except on the server itself (localhost), so they can set up."""
     if user["role"] != "owner":
         if not user["email_ok"]:
             return "email"
         if not user["phone_ok"]:
             return "phone"
-        if not has_passkey(user["id"]):
-            return "add-passkey"
+    if not has_passkey(user["id"]) and (public or user["role"] != "owner"):
+        return "add-passkey"
     if has_passkey(user["id"]) and not login["proven"]:
         return "use-passkey"
     return None
@@ -316,7 +318,8 @@ def find_login(token):
     if not login:
         return None, None
     user = one("SELECT * FROM users WHERE id=?", login["user_id"])
-    if now - login["used"] >= user["stay"] or now - login["created"] >= LOGIN_MAX:
+    longest = OWNER_LOGIN_MAX if user["role"] == "owner" else LOGIN_MAX
+    if now - login["used"] >= min(user["stay"], DAY) or now - login["created"] >= longest:
         run("DELETE FROM logins WHERE key=?", login["key"])
         return None, None
     if now - login["used"] > 30:

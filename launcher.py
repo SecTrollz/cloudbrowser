@@ -17,7 +17,7 @@ import threading
 import docker
 from flask import Flask, jsonify, request
 
-TAG = os.environ.get("TOAST_SESSION_TAG", "1.18.0")
+TAG = os.environ.get("TOAST_SESSION_TAG", "1.18.0-rolling-weekly")
 BROWSERS = ("chrome", "firefox", "brave", "edge", "chromium", "vivaldi", "tor-browser")
 TOKEN = os.environ.get("TOAST_LAUNCHER_TOKEN", "")
 GATEWAY = "toast_gateway"

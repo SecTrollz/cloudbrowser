@@ -10,7 +10,7 @@ side of each.
 
 **Status: best-effort, not live-verified end-to-end.** The entrypoint
 wrapper below is built against facts confirmed directly against the pulled
-`kasmweb/chrome:1.16.0`/`kasmweb/firefox:1.16.0`/`kasmweb/chromium:1.16.0`
+`kasmweb/chrome:1.18.0-rolling-weekly`/`kasmweb/firefox:1.18.0-rolling-weekly`/`kasmweb/chromium:1.18.0-rolling-weekly`
 images this session (`docker inspect`'s reported ENTRYPOINT/CMD/USER,
 `docker cp`'d contents of `/dockerstartup/custom_startup.sh` and
 `/dockerstartup/vnc_startup.sh`, confirmed `setpriv` is present, confirmed
