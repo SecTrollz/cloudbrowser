@@ -2,7 +2,8 @@
 // before this runs. When the browser is up, requests go straight through to
 // it. When it isn't, this shows the start page.
 //
-// Its AWS key can start and stop the cloud browser and nothing else.
+// Its AWS key can start and stop the cloud browser and nothing else. The key
+// arrives sealed: only this Worker holds SEAL_KEY, which opens it.
 
 const TARGET = 'AmazonEC2ContainerServiceV20141113.';
 const OLDEST_HOURS = 5; // backstop: the browser stops itself after 4
@@ -14,6 +15,16 @@ async function hmac(key, s) {
   return crypto.subtle.sign('HMAC', k, bytes(s));
 }
 
+let opened;
+async function awsSecret(env) {
+  if (env.AWS_SECRET_ACCESS_KEY) return env.AWS_SECRET_ACCESS_KEY;
+  if (!opened) {
+    const key = await crypto.subtle.importKey('jwk', JSON.parse(env.SEAL_KEY), {name: 'RSA-OAEP', hash: 'SHA-256'}, false, ['decrypt']);
+    opened = new TextDecoder().decode(await crypto.subtle.decrypt('RSA-OAEP', key, unbase64(env.SEALED_AWS_SECRET)));
+  }
+  return opened;
+}
+
 export async function ecs(env, action, input, now = new Date()) {
   const host = `ecs.${env.AWS_REGION}.amazonaws.com`, body = JSON.stringify(input);
   const stamp = now.toISOString().replace(/[-:]|\.\d{3}/g, ''), day = stamp.slice(0, 8);
@@ -21,7 +32,7 @@ export async function ecs(env, action, input, now = new Date()) {
   const names = Object.keys(headers).join(';');
   const canonical = ['POST', '/', '', ...Object.entries(headers).map(([k, v]) => `${k}:${v}`), '', names, await sha256(body)].join('\n');
   const scope = `${day}/${env.AWS_REGION}/ecs/aws4_request`;
-  let key = 'AWS4' + env.AWS_SECRET_ACCESS_KEY;
+  let key = 'AWS4' + await awsSecret(env);
   for (const part of [day, env.AWS_REGION, 'ecs', 'aws4_request']) key = await hmac(key, part);
   const signature = hex(await hmac(key, ['AWS4-HMAC-SHA256', stamp, scope, await sha256(canonical)].join('\n')));
   delete headers.host;
@@ -70,7 +81,8 @@ async function start(env, profile) {
     networkConfiguration: {awsvpcConfiguration: {subnets: env.SUBNETS.split(','), securityGroups: [env.SECURITY_GROUP], assignPublicIp: 'ENABLED'}},
     overrides: {containerOverrides: [
       {name: 'browser', environment: [{name: 'VNC_PW', value: password}]},
-      {name: 'dashboard', environment: [{name: 'VNC_PW', value: password}, {name: 'TOAST_SECRET', value: secret}]}]},
+      {name: 'dashboard', environment: [{name: 'VNC_PW', value: password}, {name: 'TOAST_SECRET', value: secret}]},
+      {name: 'cloudflared', environment: [{name: 'TUNNEL_TOKEN', value: env.TUNNEL_TOKEN}]}]},
   });
   if (!r.tasks.length) throw new Error('RunTask: ' + JSON.stringify(r.failures));
 }
