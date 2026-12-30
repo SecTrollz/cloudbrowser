@@ -57,10 +57,11 @@ BROWSERS_EACH = int(os.environ.get("TOAST_BROWSERS_PER_CUSTOMER", "1"))
 NAMES = {"chrome": "Chrome", "firefox": "Firefox", "brave": "Brave", "edge": "Edge", "chromium": "Chromium",
          "vivaldi": "Vivaldi", "tor-browser": "Tor Browser", "tor": "Tor Browser"}
 
-login_throttle = auth.Throttle()
-email_throttle = auth.Throttle(limit=30)
-signup_throttle = auth.Throttle(limit=5, window=3600)
-password_throttle = auth.Throttle()
+# Addresses and accounts are counted apart, so one can be locked without the other.
+login_throttle = accounts.Throttle("login address")
+email_throttle = accounts.Throttle("login account", limit=30)
+signup_throttle = accounts.Throttle("signup", limit=5, window=3600)
+password_throttle = accounts.Throttle("password")
 
 
 def check_config():

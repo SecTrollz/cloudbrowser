@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS codes (
   hash TEXT NOT NULL, ends REAL NOT NULL, tries INTEGER NOT NULL DEFAULT 0, sent REAL NOT NULL,
   PRIMARY KEY (user_id, kind));
 CREATE TABLE IF NOT EXISTS sms_log (sent REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS failures (kind TEXT NOT NULL, who TEXT NOT NULL, at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS failures_who ON failures(kind, who, at);
 CREATE TABLE IF NOT EXISTS passkeys (
   id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   public_key BLOB NOT NULL, counter INTEGER NOT NULL, created REAL NOT NULL);
@@ -122,6 +124,28 @@ def run(sql, *args):
 
 def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+class Throttle:
+    """Blocks someone after `limit` failures inside `window` seconds. Kept in the
+    database, so a restart doesn't let anyone back in early. Addresses and
+    emails are stored hashed."""
+
+    def __init__(self, kind, limit=5, window=900, clock=time.time):
+        self._kind, self._limit, self._window, self._clock = kind, limit, window, clock
+
+    def blocked(self, who):
+        return one("SELECT count(*) n FROM failures WHERE kind=? AND who=? AND at>?",
+                   self._kind, sha(str(who)), self._clock() - self._window)["n"] >= self._limit
+
+    def fail(self, who):
+        now = self._clock()
+        with tx() as c:
+            c.execute("DELETE FROM failures WHERE kind=? AND at<=?", (self._kind, now - self._window))
+            c.execute("INSERT INTO failures VALUES (?,?,?)", (self._kind, sha(str(who)), now))
+
+    def clear(self, who):
+        run("DELETE FROM failures WHERE kind=? AND who=?", self._kind, sha(str(who)))
 
 
 # ---- Setup ----

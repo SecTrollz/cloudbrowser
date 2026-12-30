@@ -54,9 +54,6 @@ def world(tmp_path, monkeypatch):
         "name": "banking", "browser": "firefox", "port": "6905", "container": "toast_banking", "ip": "172.20.0.14",
         "deployed": True, "running": True, "status": "running", "lang": "en", "tz": "UTC", "vnc_pw": "hunter2",
         "watched": []}])
-    for name in ("login_throttle", "email_throttle", "signup_throttle", "password_throttle"):
-        t = getattr(site, name)
-        monkeypatch.setattr(t, "_failures", {})
     site._stream_cache.clear()
     site._catalog["at"] = -1000.0
     return w
@@ -339,6 +336,49 @@ def test_strangers_cannot_lock_out_an_account_with_a_passkey(world):
         site.email_throttle.fail(OWNER)
     assert post(client(), "/login", email="a@example.com", password=PW).status_code == 200
     assert post(client(), "/login", email=OWNER, password=OWNER_PW).status_code == 429  # no passkey yet
+
+
+def test_throttle_blocks_then_recovers_and_is_per_client(world):
+    now = [1000.0]
+    t = accounts.Throttle("test", limit=3, window=60, clock=lambda: now[0])
+    for _ in range(3):
+        assert not t.blocked("a")
+        t.fail("a")
+    assert t.blocked("a") and not t.blocked("b")
+    now[0] += 60
+    assert not t.blocked("a")
+
+
+def test_a_restart_does_not_lift_a_lockout(world):
+    for _ in range(5):
+        assert post(client(), "/login", email=OWNER, password="wrong password 1").status_code == 401
+    accounts.db().close()
+    del accounts._local.conn
+    accounts.init(OWNER, OWNER_HASH)  # what a restart does
+    assert post(client(), "/login", email=OWNER, password=OWNER_PW).status_code == 429
+    assert accounts.Throttle("login address").blocked("127.0.0.1")  # a new process sees it too
+    accounts.run("UPDATE failures SET at=at-901")
+    assert post(client(), "/login", email=OWNER, password=OWNER_PW).status_code == 200
+
+
+def test_address_and_account_are_locked_apart(world):
+    for n in range(30):
+        c = client()
+        r = c.post("/login", data={"email": OWNER, "password": "wrong password 1"}, headers=H,
+                   environ_base={"REMOTE_ADDR": f"10.0.0.{n}"})
+        assert r.status_code == 401
+    assert post(client(), "/login", email=OWNER, password=OWNER_PW).status_code == 429  # the account, from a new address
+    assert not site.login_throttle.blocked("127.0.0.1")
+    assert OWNER not in str([tuple(r) for r in accounts.rows("SELECT * FROM failures")])
+
+
+def test_lockouts_do_not_stop_stripe(shop):
+    for t in (site.login_throttle, site.signup_throttle, site.password_throttle):
+        for _ in range(10):
+            t.fail("127.0.0.1")
+    assert hook("charge.refunded", {"id": "ch_9", "object": "charge", "payment_intent": "pi_none",
+                                    "amount": 1, "amount_refunded": 1}).status_code == 200
+    assert hook("charge.refunded", {"object": "charge"}, secret="guess").status_code == 400
 
 
 def test_logins_end(world):

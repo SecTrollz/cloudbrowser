@@ -10,17 +10,18 @@ map $http_upgrade $connection_upgrade {
     ''      '';
 }
 
-# Login attempts are counted apart from the other password forms, equally strictly.
+# Login gets 10 tries a minute. Every other form with a password or passkey gets
+# 5, counted apart for each form.
 map $uri $limited_login {
     /login  $binary_remote_addr;
     default "";
 }
 map $uri $limited_form {
     /login  "";
-    default $binary_remote_addr;
+    default "$binary_remote_addr$uri";
 }
 limit_req_zone $limited_login zone=login:1m rate=10r/m;
-limit_req_zone $limited_form zone=forms:1m rate=10r/m;
+limit_req_zone $limited_form zone=forms:2m rate=5r/m;
 limit_req_zone $binary_remote_addr zone=site:2m rate=30r/s;
 limit_req_status 429;
 

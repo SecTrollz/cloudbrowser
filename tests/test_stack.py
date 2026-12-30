@@ -7,7 +7,7 @@ log in:
 
 The owner's account must have no passkey, since this logs in with the password
 alone. It starts and ends one throwaway browser. The wrong-password test runs last and locks this machine out for 15 minutes.
-Restart the dashboard to clear that.
+Restarting does not clear that. Use a test stack with its own database, never the real one.
 """
 
 import asyncio
