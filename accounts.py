@@ -286,6 +286,10 @@ def has_passkey(user_id):
     return bool(one("SELECT 1 FROM passkeys WHERE user_id=?", user_id))
 
 
+def email_has_passkey(email):
+    return bool(one("SELECT 1 FROM passkeys p JOIN users u ON u.id=p.user_id WHERE u.email=?", email))
+
+
 def next_step(user, login, public=True):
     """What's left before this login may use the site, or None. The owner needs a
     passkey too, except on the server itself (localhost), so they can set up."""

@@ -530,7 +530,9 @@ def login():
     if request.method == "GET":
         return redirect("/") if g.user else render_template("login.html")
     who, email = client_address(), form("email").strip().lower()
-    if login_throttle.blocked(who) or email_throttle.blocked(email):
+    # The limit per email slows down guessing from many addresses. An account with
+    # a passkey is safe from that, and mustn't be locked out by a stranger's guesses.
+    if login_throttle.blocked(who) or (email_throttle.blocked(email) and not accounts.email_has_passkey(email)):
         print(f"[login] throttled {who}", flush=True)
         raise Problem("Too many wrong passwords. Try again in 15 minutes.", 429)
     user = accounts.check_password(email, form("password", 1024))

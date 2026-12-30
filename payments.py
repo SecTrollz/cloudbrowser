@@ -95,6 +95,8 @@ def checkout(user, price, origin):
             "line_items": [{"price": price, "quantity": 1}],
             "customer_email": user["email"],
             "client_reference_id": str(user["id"]),
+            # So buyers recognize the charge on their card statement.
+            "payment_intent_data": {"statement_descriptor_suffix": "BYTESWAMP"},
             "success_url": origin + "/time?paid={CHECKOUT_SESSION_ID}",
             "cancel_url": origin + "/time",
         })

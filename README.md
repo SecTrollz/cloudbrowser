@@ -11,6 +11,8 @@ It's built on [KasmVNC](https://github.com/kasmtech/KasmVNC) and [Kasm's browser
 
 ## Install
 
+This needs a server of its own. It can't run on AWS Fargate, which doesn't allow the Docker and firewall access that keeps customers apart.
+
 You need Linux, Docker with Compose v2, about 4 GB of disk per browser type, and 2 GB of memory per open browser.
 
 ```bash
@@ -19,7 +21,7 @@ cd cloudbrowser
 ./setup.sh
 ```
 
-Setup makes random secrets, asks for a password, downloads the browsers and starts everything. Then open http://localhost:8081.
+Setup makes random secrets, asks for your email and a password, downloads the browsers and starts everything. Then open http://localhost:8081.
 
 To download fewer browsers: `TOAST_PULL="chrome firefox" ./setup.sh`
 

@@ -332,6 +332,15 @@ def test_owner_needs_a_passkey_at_the_public_address(world):
     assert c.get("/internal/stream-auth/banking", headers={"X-Toast-Gateway": "1"}, **public).status_code == 403
 
 
+def test_strangers_cannot_lock_out_an_account_with_a_passkey(world):
+    customer()
+    for _ in range(30):
+        site.email_throttle.fail("a@example.com")
+        site.email_throttle.fail(OWNER)
+    assert post(client(), "/login", email="a@example.com", password=PW).status_code == 200
+    assert post(client(), "/login", email=OWNER, password=OWNER_PW).status_code == 429  # no passkey yet
+
+
 def test_logins_end(world):
     c, uid = customer()
     assert c.get("/account").status_code == 200
@@ -392,6 +401,7 @@ def test_paying_adds_time_exactly_once(shop):
     assert post(c, "/time/checkout", price="price_other").status_code == 404
     assert post(c, "/time/checkout", price="price_1").json["next"].startswith("https://checkout.stripe.com/")
     assert shop.made[0]["line_items"] == [{"price": "price_1", "quantity": 1}]
+    assert shop.made[0]["payment_intent_data"] == {"statement_descriptor_suffix": "BYTESWAMP"}
     c.get("/time?paid=cs_test_1")
     assert hook("checkout.session.completed", {"id": "cs_test_1", "object": "checkout.session"}).status_code == 200
     assert accounts.balance(uid) == 0  # Stripe says unpaid, whatever the visitor or the event claims
