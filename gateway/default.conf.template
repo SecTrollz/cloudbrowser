@@ -26,7 +26,7 @@ server {
     server_name ${TOAST_HOSTNAME} localhost 127.0.0.1;
 
     # Only cloudflared's network may tell us the visitor's real address.
-    set_real_ip_from 172.21.0.0/24;
+    set_real_ip_from ${TOAST_TUNNEL_FROM};
     real_ip_header CF-Connecting-IP;
 
     absolute_redirect off;
@@ -48,7 +48,7 @@ server {
     location ^~ /internal/    { return 404; }
 
     location / {
-        proxy_pass http://172.21.0.2:8080;
+        proxy_pass http://${TOAST_DASHBOARD};
     }
 
     location = /login {
@@ -56,9 +56,9 @@ server {
         # A strong password can look like an attack, so the WAF checks
         # everything about a login except the password's own text.
         modsecurity_rules '
-            SecRule REQUEST_METHOD "@streq POST" "id:10001,phase:1,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:password"
+            SecRule REQUEST_METHOD "@streq POST" "id:10001,phase:1,pass,nolog,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:password,ctl:ruleRemoveTargetByTag=OWASP_CRS;ARGS:again"
         ';
-        proxy_pass http://172.21.0.2:8080;
+        proxy_pass http://${TOAST_DASHBOARD};
     }
 
     # Runs before every /p/ request. Answers 204 only for a logged-in owner
@@ -66,7 +66,7 @@ server {
     location = /_stream_auth {
         internal;
         modsecurity off;
-        proxy_pass http://172.21.0.2:8080/internal/stream-auth/$profile;
+        proxy_pass http://${TOAST_DASHBOARD}/internal/stream-auth/$profile;
         proxy_pass_request_body off;
         proxy_set_header Content-Length "";
         proxy_set_header Authorization "";

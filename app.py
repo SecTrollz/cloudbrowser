@@ -23,7 +23,12 @@ from vncdotool import api as vnc_api
 import auth
 
 app = Flask(__name__)
-client = docker.from_env()
+FARGATE = os.environ.get("TOAST_BACKEND") == "fargate"
+if FARGATE:
+    import fargate_mode
+    client = None
+else:
+    client = docker.from_env()
 
 COMPOSE_FILE = os.path.join(os.path.dirname(__file__), "docker-compose.yml")
 DEFAULT_SECRET_PLACEHOLDER = "changeme_use_env_file"
@@ -35,6 +40,12 @@ KASM_WS_PATH = "/websockify"
 KASM_USER = "kasm_user"
 
 PASSWORD_HASH = os.environ.get("TOAST_PASSWORD_HASH", "")
+password_file = fargate_mode.PasswordFile("/data/password_hash") if FARGATE else None
+PUBLIC_HOST = os.environ.get("TOAST_HOSTNAME", "")
+
+def password_hash():
+    return password_file.read() if password_file else PASSWORD_HASH
+
 TRUSTED_GATEWAY = os.environ.get("TOAST_TRUSTED_GATEWAY", "")
 SESSION_COOKIE = "toast_session"
 COOKIE_SECURE = os.environ.get("TOAST_COOKIE_SECURE", "true").lower() != "false"
@@ -48,7 +59,7 @@ def check_config():
     problems = []
     if TOAST_SECRET in PLACEHOLDER_SECRETS or len(TOAST_SECRET) < 32:
         problems.append("TOAST_SECRET must be a random string of 32+ characters")
-    if not auth.valid_hash(PASSWORD_HASH):
+    if not FARGATE and not auth.valid_hash(PASSWORD_HASH):
         problems.append("TOAST_PASSWORD_HASH is missing or broken (run: ./toast.sh set-password)")
     if problems:
         sys.exit("Not starting:\n  - " + "\n  - ".join(problems))
@@ -91,6 +102,8 @@ def get_compose_browser_services():
 def get_profiles():
     """Combine live Docker containers with profiles only defined in docker-compose.yml
     so undeployed profiles show up instead of silently disappearing."""
+    if FARGATE:
+        return [fargate_mode.profile()]
     profiles = []
     deployed_names = set()
     try:
@@ -144,6 +157,11 @@ def get_profiles():
     return sorted(profiles, key=lambda x: x["name"])
 
 def container_action(name, action):
+    if FARGATE:
+        if action != "stop" or name != fargate_mode.profile()["container"]:
+            return {"ok": False, "error": "only stopping works here"}
+        fargate_mode.shut_down("turned off by owner", delay=1)
+        return {"ok": True}
     try:
         c = client.containers.get(name)
         if c.labels.get("toast.role") != "browser":
@@ -1041,7 +1059,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         {% elif p.running %}
         <a href="{{ stream_url(p.name) }}" target="_blank" rel="noopener" class="btn btn-open">↗ Open</a>
         <button class="btn btn-stop" onclick="containerAction('{{ p.container }}', 'stop')">■ Stop</button>
-        <button class="btn" onclick="containerAction('{{ p.container }}', 'restart')">↺</button>
+        {% if not fargate %}<button class="btn" onclick="containerAction('{{ p.container }}', 'restart')">↺</button>{% endif %}
         {% else %}
         <button class="btn btn-start" onclick="containerAction('{{ p.container }}', 'start')">▶ Start</button>
         {% endif %}
@@ -1049,11 +1067,18 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     </div>
     {% endfor %}
 
+    {% if fargate %}
+    <a href="/__start" class="add-card">
+      <div class="add-icon">⇄</div>
+      <span>Switch profile</span>
+    </a>
+    {% else %}
     <a href="#" class="add-card" onclick="alert('Edit docker-compose.yml to add profiles, then run: docker compose up -d')">
       <div class="add-icon">+</div>
       <span>Add Profile</span>
       <span style="opacity:0.5; font-size:9px;">edit docker-compose.yml</span>
     </a>
+    {% endif %}
   </div>
 
 </main>
@@ -1086,7 +1111,7 @@ async function containerAction(name, action) {
     const res = await apiFetch(`/api/container/${name}/${action}`, { method: 'POST' });
     const data = await res.json();
     if (data.ok) {
-      setTimeout(() => location.reload(), 1500);
+      setTimeout(() => { location.href = {{ '"/__start"' | safe if fargate else '"/"' | safe }}; }, 1500);
     } else {
       alert('Error: ' + (data.error || 'unknown'));
       btn.disabled = false;
@@ -1181,9 +1206,12 @@ LOGIN_HTML = """<!DOCTYPE html>
 <form method="post" action="/login">
   <h1>Toast Browser</h1>
   {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
-  <label for="password">Password</label>
-  <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
-  <button type="submit">Log in</button>
+  {% if choosing %}<p>First visit. Choose a password of 12 or more characters.</p>{% endif %}
+  <label for="password">{{ "New password" if choosing else "Password" }}</label>
+  <input id="password" name="password" type="password" autocomplete="{{ 'new-password' if choosing else 'current-password' }}" required autofocus>
+  {% if choosing %}<label for="again">Same password again</label>
+  <input id="again" name="again" type="password" autocomplete="new-password" required>{% endif %}
+  <button type="submit">{{ "Save and log in" if choosing else "Log in" }}</button>
 </form></body></html>"""
 
 @app.route("/healthz")
@@ -1195,18 +1223,40 @@ def login():
     if request.method == "GET":
         if sessions.valid(request.cookies.get(SESSION_COOKIE)):
             return redirect("/")
-        return render_template_string(LOGIN_HTML, error=None)
+        return render_template_string(LOGIN_HTML, error=None, choosing=FARGATE and not password_hash())
     who = client_address()
+    if FARGATE and not password_hash():
+        return choose_password(who)
     if login_throttle.blocked(who):
         print(f"[login] throttled {who}", flush=True)
         return render_template_string(
             LOGIN_HTML, error="Too many wrong passwords. Try again in 15 minutes."), 429
-    if not auth.verify_password(request.form.get("password", "")[:1024], PASSWORD_HASH):
+    if not auth.verify_password(request.form.get("password", "")[:1024], password_hash()):
         login_throttle.fail(who)
         print(f"[login] wrong password from {who}", flush=True)
         return render_template_string(LOGIN_HTML, error="Wrong password."), 401
     login_throttle.clear(who)
     print(f"[login] ok from {who}", flush=True)
+    return logged_in()
+
+def choose_password(who):
+    # Pages inside the cloud browser can reach this port too. They can't fake
+    # the public address, which only arrives through the owner's Cloudflare
+    # login, so nothing in there can choose the password first.
+    if request.host != PUBLIC_HOST or request.headers.get("Origin") != f"https://{PUBLIC_HOST}":
+        return "", 403
+    first, again = request.form.get("password", ""), request.form.get("again", "")
+    problem = ("Use at least 12 characters." if len(first) < 12 else
+               "Use 1024 characters or fewer." if len(first) > 1024 else
+               "Those didn't match." if first != again else None)
+    if problem:
+        return render_template_string(LOGIN_HTML, error=problem, choosing=True), 400
+    if not password_file.create(auth.hash_password(first)):
+        return redirect("/login")
+    print(f"[login] password chosen from {who}", flush=True)
+    return logged_in()
+
+def logged_in():
     resp = redirect("/")
     resp.set_cookie(SESSION_COOKIE, sessions.create(), httponly=True,
                     secure=COOKIE_SECURE, samesite="Lax", max_age=12 * 3600)
@@ -1252,7 +1302,7 @@ def index():
         for p in profiles
     ]
     return render_template_string(DASHBOARD_HTML, profiles=profiles,
-                                   profiles_data=profiles_data, stream_url=stream_url)
+                                   profiles_data=profiles_data, stream_url=stream_url, fargate=FARGATE)
 
 @app.route("/api/profiles")
 def api_profiles():
@@ -1340,4 +1390,8 @@ def api_control_keypress(name):
 if __name__ == "__main__":
     from waitress import serve
     check_config()
-    serve(app, host="0.0.0.0", port=8080, threads=16)
+    if FARGATE:
+        fargate_mode.watch()
+        serve(app, host="127.0.0.1", port=8090, threads=16)
+    else:
+        serve(app, host="0.0.0.0", port=8080, threads=16)

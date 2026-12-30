@@ -276,3 +276,13 @@ data/
 
 Built on [KasmVNC](https://github.com/kasmtech/KasmVNC) open source streaming technology and [KasmWeb Docker images](https://hub.docker.com/u/kasmweb). Inspired by the NetworkChuck cloud browser concept.
 
+
+## Running it on AWS Fargate
+
+Instead of a server that's always on, the cloud browser can run only while you use it. `fargate/worker.js` runs on Cloudflare's free plan behind Cloudflare Access. It shows a start page, starts the profile you pick, and passes everything else through once it's up.
+
+- One profile runs at a time, as one Fargate task: browser, dashboard, gateway and tunnel.
+- It switches off after 15 minutes with nobody watching, or 4 hours at most. The start page's worker also stops anything older than 5 hours.
+- Profiles are kept on encrypted storage. The first visit asks you to choose the password.
+- The task has no AWS permissions, and nothing can connect to it from the internet except through the tunnel.
+- Traffic capture and handibot need the Docker setup above. They don't work here.
