@@ -1,0 +1,9 @@
+{% extends "base.html" %}{% block title %}Log in{% endblock %}
+{% block main %}<section><div class="wrap"><div class="narrow"><h1>Log in</h1>
+<form data-send="/login">
+  <label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" required autofocus>
+  <label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button class="btn primary">Log in</button><p class="msg" role="alert"></p>
+</form>
+<p><a class="textlink" href="/reset">Forgot your password?</a></p><p>No account? <a class="textlink" href="/signup">Sign up</a></p>
+</div></div></section>{% endblock %}

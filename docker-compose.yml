@@ -1,8 +1,7 @@
-# ╔═══════════════════════════════════════════════════════╗
-# ║           TOAST BROWSER — Single User Stack           ║
-# ║  Isolated, fingerprint-separated browser profiles     ║
-# ║  Built on KasmVNC open source streaming technology    ║
-# ╚═══════════════════════════════════════════════════════╝
+# ByteSwamp Cloud Browser.
+#   - Your saved profiles: the browser_* services below. Only the owner sees them.
+#   - Throwaway browsers: made by the launcher when someone starts one, and
+#     deleted when their time ends. They aren't listed here.
 #
 # Reaching it:
 #   - From the internet: only through Cloudflare Tunnel -> gateway, which runs
@@ -40,19 +39,35 @@ networks:
     internal: true
 
 volumes:
+  accounts:
+  viewer:
   profile_work:
   profile_personal:
   profile_research:
   profile_social:
   profile_banking:
   profile_dev:
-  dashboard_data:
+
+# Every saved profile. The start script needs root for a moment, to trust
+# handibot's certificate when there is one, then becomes an ordinary user for
+# good. SETUID and SETGID are what that takes; it gets no other rights.
+x-profile: &profile
+  restart: unless-stopped
+  shm_size: "512m"
+  mem_limit: 4g
+  pids_limit: 2048
+  cap_drop: [ALL]
+  cap_add: [SETUID, SETGID]
+  security_opt:
+    - no-new-privileges:true
+  # Asked for directly, because the firewall keeps profiles off the local network.
+  dns: [1.1.1.1, 9.9.9.9]
 
 services:
 
-  # ─────────────────────────────────────────────
-  # Dashboard — The control panel UI
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # Dashboard - The control panel UI
+  # ---------------------------------------------
   dashboard:
     build:
       context: .
@@ -64,16 +79,36 @@ services:
       # For handibot and scripts on this machine, using TOAST_SECRET.
       - "127.0.0.1:8080:8080"
     volumes:
-      - dashboard_data:/data
-      - ./profiles:/profiles:ro
+      # Accounts, time and payments. Back it up: ./toast.sh backup
+      - accounts:/data
       - ./docker-compose.yml:/app/docker-compose.yml:ro
+      # Only so the System page can say when traffic capture is on.
+      - ./proxy/runtime:/app/proxy-runtime:ro
     environment:
       - TOAST_SECRET=${TOAST_SECRET:?run ./setup.sh first}
       - TOAST_PASSWORD_HASH=${TOAST_PASSWORD_HASH:?run ./toast.sh set-password first}
+      - TOAST_OWNER_EMAIL=${TOAST_OWNER_EMAIL:?add your email to .env}
+      - TOAST_LAUNCHER_TOKEN=${TOAST_LAUNCHER_TOKEN:?run ./setup.sh first}
       - TOAST_TRUSTED_GATEWAY=172.21.0.3
+      - TOAST_MAX_HOURS=${TOAST_MAX_HOURS:-168}
+      - TOAST_MAX_BROWSERS=${TOAST_MAX_BROWSERS:-4}
+      - TOAST_BROWSERS_PER_CUSTOMER=${TOAST_BROWSERS_PER_CUSTOMER:-1}
+      - TOAST_STRIPE_KEY=${TOAST_STRIPE_KEY:-}
+      - TOAST_STRIPE_WEBHOOK_SECRET=${TOAST_STRIPE_WEBHOOK_SECRET:-}
+      - TOAST_STRIPE_PRICES=${TOAST_STRIPE_PRICES:-}
+      - TOAST_SMTP_HOST=${TOAST_SMTP_HOST:-}
+      - TOAST_SMTP_PORT=${TOAST_SMTP_PORT:-465}
+      - TOAST_SMTP_USER=${TOAST_SMTP_USER:-}
+      - TOAST_SMTP_PASSWORD=${TOAST_SMTP_PASSWORD:-}
+      - TOAST_MAIL_FROM=${TOAST_MAIL_FROM:-}
+      - TWILIO_SID=${TWILIO_SID:-}
+      - TWILIO_TOKEN=${TWILIO_TOKEN:-}
+      - TWILIO_FROM=${TWILIO_FROM:-}
+      - TOAST_SMS_PER_DAY=${TOAST_SMS_PER_DAY:-100}
       - DOCKER_HOST=tcp://docker_proxy:2375
     depends_on:
       - docker_proxy
+      - launcher
     read_only: true
     tmpfs:
       - /tmp
@@ -89,11 +124,11 @@ services:
     labels:
       - "toast.role=dashboard"
 
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   # The dashboard's narrow door to Docker: look at containers, and start,
   # stop or restart them. It can't create any, run commands in them, or
   # touch the host.
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   docker_proxy:
     image: tecnativa/docker-socket-proxy@sha256:db498882be4d6725fecebfe4654e69738ace919c783702d7116dd650aeeda57a
     container_name: toast_docker_proxy
@@ -107,29 +142,111 @@ services:
       - ALLOW_RESTARTS=1
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
+    read_only: true
+    tmpfs:
+      - /run
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     networks:
       - control_net
 
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # Makes and deletes throwaway browsers, from a fixed list and nothing else
+  # (launcher.py). It holds the Docker socket, so it sits on a network with no
+  # internet and only answers the dashboard.
+  # ---------------------------------------------
+  launcher:
+    image: toast-dashboard
+    container_name: toast_launcher
+    restart: unless-stopped
+    command: ["python", "launcher.py"]
+    user: root
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    environment:
+      - TOAST_LAUNCHER_TOKEN=${TOAST_LAUNCHER_TOKEN:?run ./setup.sh first}
+      - TOAST_SESSION_TAG=${TOAST_SESSION_TAG:-1.18.0-rolling-weekly}
+      - TOAST_SESSION_MEMORY=${TOAST_SESSION_MEMORY:-2g}
+      - TOAST_SESSION_CPUS=${TOAST_SESSION_CPUS:-2}
+    depends_on:
+      session_firewall:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - control_net
+
+  # ---------------------------------------------
+  # Keeps every browser off this server, its local network and the other
+  # containers. The launcher won't start until these rules are in place.
+  # ---------------------------------------------
+  session_firewall:
+    build: ./firewall
+    image: toast-firewall
+    container_name: toast_session_firewall
+    restart: unless-stopped
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    security_opt:
+      - no-new-privileges:true
+
+  # ---------------------------------------------
+  # Copies the live view's own files (HTML and scripts) out of the browser
+  # image once, for the gateway to serve. Browsers never serve pages on this
+  # site, so one that's been broken into can't run code as whoever is watching.
+  # ---------------------------------------------
+  viewer_files:
+    image: kasmweb/chromium:${TOAST_SESSION_TAG:-1.18.0-rolling-weekly}
+    container_name: toast_viewer_files
+    user: root
+    entrypoint: ["sh", "-c", "cd /usr/share/kasmvnc/www && cp -R app assets core *.html *.js package.json /viewer/ && chmod -R a+rX /viewer"]
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - viewer:/viewer
+
+  # ---------------------------------------------
   # Gateway: OWASP Core Rule Set WAF, rate limits, login check
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   gateway:
     image: owasp/modsecurity-crs@sha256:9b03c9dc266f944e2383c8ed7d941ad02493cdc931b254122925d54e0861c76d
     container_name: toast_gateway
     restart: unless-stopped
     depends_on:
-      - dashboard
+      dashboard:
+        condition: service_started
+      viewer_files:
+        condition: service_completed_successfully
+    cap_drop: [ALL]
     ports:
       - "127.0.0.1:8081:8080"
     volumes:
+      - viewer:/viewer:ro
       - ./gateway/default.conf.template:/etc/nginx/templates/conf.d/default.conf.template:ro
     environment:
       - TOAST_HOSTNAME=${TOAST_HOSTNAME:-browser.byteswamp.com}
+      - TOAST_DASHBOARD=172.21.0.2:8080
+      - TOAST_TUNNEL_FROM=172.21.0.4
       - MODSEC_RULE_ENGINE=${TOAST_WAF_MODE:-On}
       - BLOCKING_PARANOIA=1
       # Rule hits and the request line only. The image's default also logs
       # cookies and form bodies, which would include the login password.
       - MODSEC_AUDIT_LOG_PARTS=AHZ
+    # The image's own check looks for HTTPS on 8443, which isn't used here.
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
     security_opt:
       - no-new-privileges:true
     networks:
@@ -138,13 +255,13 @@ services:
       edge_net:
         ipv4_address: 172.21.0.3
 
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   # Cloudflare Tunnel. Connects outwards, so the server needs no open ports.
   # Start with: docker compose --profile tunnel up -d
   # In Cloudflare, point the hostname at http://172.21.0.3:8080
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   cloudflared:
-    image: cloudflare/cloudflared:2026.12.2
+    image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
     container_name: toast_cloudflared
     restart: unless-stopped
     profiles: [tunnel]
@@ -153,23 +270,24 @@ services:
       - TUNNEL_TOKEN=${TUNNEL_TOKEN:-}
     depends_on:
       - gateway
+    read_only: true
+    cap_drop: [ALL]
     security_opt:
       - no-new-privileges:true
     networks:
-      - edge_net
+      edge_net:
+        # Fixed, so it can't take the dashboard's or gateway's address after a reboot.
+        ipv4_address: 172.21.0.4
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Work — Chrome, professional persona
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # PROFILE: Work - Chrome, professional persona
+  # ---------------------------------------------
   browser_work:
-    image: kasmweb/chrome:1.16.0
+    <<: *profile
+    image: kasmweb/chrome:${TOAST_SESSION_TAG:-1.18.0-rolling-weekly}
     container_name: toast_work
-    restart: unless-stopped
-    shm_size: "512m"
     user: root
     entrypoint: ["/handibot-proxy-mount/entrypoint-wrapper.sh"]
-    ports:
-      - "127.0.0.1:6901:6901"
     volumes:
       - profile_work:/home/kasm-user
       - ./proxy/entrypoint-wrapper.sh:/handibot-proxy-mount/entrypoint-wrapper.sh:ro
@@ -185,28 +303,21 @@ services:
     networks:
       toast_net:
         ipv4_address: 172.20.0.10
-    security_opt:
-      - no-new-privileges:true
     labels:
       - "toast.role=browser"
       - "toast.profile=work"
       - "toast.browser=chrome"
-      - "toast.color=#3B82F6"
-      - "toast.icon=💼"
       - "toast.port=6901"
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Personal — Firefox, home persona
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # PROFILE: Personal - Firefox, home persona
+  # ---------------------------------------------
   browser_personal:
-    image: kasmweb/firefox:1.16.0
+    <<: *profile
+    image: kasmweb/firefox:${TOAST_SESSION_TAG:-1.18.0-rolling-weekly}
     container_name: toast_personal
-    restart: unless-stopped
-    shm_size: "512m"
     user: root
     entrypoint: ["/handibot-proxy-mount/entrypoint-wrapper.sh"]
-    ports:
-      - "127.0.0.1:6902:6901"
     volumes:
       - profile_personal:/home/kasm-user
       - ./proxy/entrypoint-wrapper.sh:/handibot-proxy-mount/entrypoint-wrapper.sh:ro
@@ -221,30 +332,24 @@ services:
     networks:
       toast_net:
         ipv4_address: 172.20.0.11
-    security_opt:
-      - no-new-privileges:true
     labels:
       - "toast.role=browser"
       - "toast.profile=personal"
       - "toast.browser=firefox"
-      - "toast.color=#F97316"
-      - "toast.icon=🏠"
       - "toast.port=6902"
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Research — Tor Browser, anonymous
+  # ---------------------------------------------
+  # PROFILE: Research - Tor Browser, anonymous
   # Deliberately NOT routed through handibot's CA/mitmproxy fallback -
   # forcing a forward proxy on top of Tor's own circuit routing conflicts
   # with the point of this profile and could weaken its anonymity. See
   # ./proxy/README.md "Why browser_research is excluded".
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
   browser_research:
-    image: kasmweb/tor-browser:1.16.0
+    <<: *profile
+    image: kasmweb/tor-browser:${TOAST_SESSION_TAG:-1.18.0-rolling-weekly}
     container_name: toast_research
-    restart: unless-stopped
-    shm_size: "512m"
-    ports:
-      - "127.0.0.1:6903:6901"
+    cap_add: []
     volumes:
       - profile_research:/home/kasm-user
     environment:
@@ -256,28 +361,21 @@ services:
     networks:
       toast_net:
         ipv4_address: 172.20.0.12
-    security_opt:
-      - no-new-privileges:true
     labels:
       - "toast.role=browser"
       - "toast.profile=research"
       - "toast.browser=tor"
-      - "toast.color=#8B5CF6"
-      - "toast.icon=🔬"
       - "toast.port=6903"
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Social — Chrome, social media
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # PROFILE: Social - Chrome, social media
+  # ---------------------------------------------
   browser_social:
-    image: kasmweb/chrome:1.16.0
+    <<: *profile
+    image: kasmweb/chrome:${TOAST_SESSION_TAG:-1.18.0-rolling-weekly}
     container_name: toast_social
-    restart: unless-stopped
-    shm_size: "512m"
     user: root
     entrypoint: ["/handibot-proxy-mount/entrypoint-wrapper.sh"]
-    ports:
-      - "127.0.0.1:6904:6901"
     volumes:
       - profile_social:/home/kasm-user
       - ./proxy/entrypoint-wrapper.sh:/handibot-proxy-mount/entrypoint-wrapper.sh:ro
@@ -292,28 +390,21 @@ services:
     networks:
       toast_net:
         ipv4_address: 172.20.0.13
-    security_opt:
-      - no-new-privileges:true
     labels:
       - "toast.role=browser"
       - "toast.profile=social"
       - "toast.browser=chrome"
-      - "toast.color=#EC4899"
-      - "toast.icon=📱"
       - "toast.port=6904"
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Banking — Firefox, financial
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # PROFILE: Banking - Firefox, financial
+  # ---------------------------------------------
   browser_banking:
-    image: kasmweb/firefox:1.16.0
+    <<: *profile
+    image: kasmweb/firefox:${TOAST_SESSION_TAG:-1.18.0-rolling-weekly}
     container_name: toast_banking
-    restart: unless-stopped
-    shm_size: "512m"
     user: root
     entrypoint: ["/handibot-proxy-mount/entrypoint-wrapper.sh"]
-    ports:
-      - "127.0.0.1:6905:6901"
     volumes:
       - profile_banking:/home/kasm-user
       - ./proxy/entrypoint-wrapper.sh:/handibot-proxy-mount/entrypoint-wrapper.sh:ro
@@ -328,28 +419,21 @@ services:
     networks:
       toast_net:
         ipv4_address: 172.20.0.14
-    security_opt:
-      - no-new-privileges:true
     labels:
       - "toast.role=browser"
       - "toast.profile=banking"
       - "toast.browser=firefox"
-      - "toast.color=#10B981"
-      - "toast.icon=🏦"
       - "toast.port=6905"
 
-  # ─────────────────────────────────────────────
-  # PROFILE: Dev — Chromium, development
-  # ─────────────────────────────────────────────
+  # ---------------------------------------------
+  # PROFILE: Dev - Chromium, development
+  # ---------------------------------------------
   browser_dev:
-    image: kasmweb/chromium:1.16.0
+    <<: *profile
+    image: kasmweb/chromium:${TOAST_SESSION_TAG:-1.18.0-rolling-weekly}
     container_name: toast_dev
-    restart: unless-stopped
-    shm_size: "512m"
     user: root
     entrypoint: ["/handibot-proxy-mount/entrypoint-wrapper.sh"]
-    ports:
-      - "127.0.0.1:6906:6901"
     volumes:
       - profile_dev:/home/kasm-user
       - ./proxy/entrypoint-wrapper.sh:/handibot-proxy-mount/entrypoint-wrapper.sh:ro
@@ -364,12 +448,8 @@ services:
     networks:
       toast_net:
         ipv4_address: 172.20.0.15
-    security_opt:
-      - no-new-privileges:true
     labels:
       - "toast.role=browser"
       - "toast.profile=dev"
       - "toast.browser=chromium"
-      - "toast.color=#BE721B"
-      - "toast.icon=🍞"
       - "toast.port=6906"

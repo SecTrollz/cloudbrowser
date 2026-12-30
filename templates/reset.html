@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% block title %}Reset password{% endblock %}
+{% block main %}<section><div class="wrap"><div class="narrow"><h1>Reset your password</h1>
+{% if open %}<form data-send="/reset" data-then="#reset-code"><label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" required>
+<button class="btn primary">Send a code</button><p class="msg" role="alert"></p></form>
+<form id="reset-code" data-send="/reset" hidden>
+  <label for="email2">Email</label><input id="email2" name="email" type="email" autocomplete="username" required>
+  <label for="code">Code</label><input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" required>
+  <label for="password">New password <small class="muted">At least 12 characters</small></label><input id="password" name="password" type="password" autocomplete="new-password" minlength="12" required>
+  <button class="btn primary">Change password</button><p class="msg" role="alert"></p></form>
+<p class="muted">You'll still need your passkey to log in.</p>
+{% else %}<p>Email isn't set up yet, so passwords can't be reset here.</p>{% endif %}
+</div></div></section>{% endblock %}

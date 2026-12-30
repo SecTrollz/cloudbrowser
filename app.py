@@ -1,47 +1,68 @@
 #!/usr/bin/env python3
 """
-Toast Browser Dashboard
-Reads Docker labels to auto-discover browser profiles and serves the control panel.
+ByteSwamp Cloud Browser: accounts, time, payments, and the browsers themselves.
+
+Two kinds of browser:
+  - Saved profiles, from docker-compose.yml. Only the owner can see them.
+  - Throwaway browsers, started by the launcher. Only whoever started one can
+    open it, and it's deleted when its time runs out.
 """
 
-import os
-import json
-import time
-import ssl
 import base64
-import asyncio
-import tempfile
-import threading
 import hmac
+import json
+import os
+import secrets
+import sqlite3
 import sys
-import yaml
-import websockets
-from flask import Flask, render_template_string, jsonify, request, redirect, Response
-import docker
-from vncdotool import api as vnc_api
+import threading
+import time
 
+import docker
+import requests
+import webauthn
+import yaml
+from flask import Flask, Response, g, jsonify, redirect, render_template, request
+from webauthn.helpers import structs as wa
+
+import accounts
 import auth
+import payments
+import vnc
+from accounts import Problem
 
 app = Flask(__name__)
-client = docker.from_env()
+app.config["MAX_CONTENT_LENGTH"] = 1024 * 1024
+FARGATE = os.environ.get("TOAST_BACKEND") == "fargate"  # customers only, no saved profiles
+client = None if FARGATE else docker.from_env()
 
 COMPOSE_FILE = os.path.join(os.path.dirname(__file__), "docker-compose.yml")
+CAPTURE_DIR = os.path.join(os.path.dirname(__file__), "proxy-runtime")
 DEFAULT_SECRET_PLACEHOLDER = "changeme_use_env_file"
 TOAST_SECRET = os.environ.get("TOAST_SECRET", "")
-VNC_IDLE_TIMEOUT = int(os.environ.get("TOAST_VNC_IDLE_TIMEOUT", "300"))
-VNC_CONNECT_TIMEOUT = 10
-KASM_INTERNAL_PORT = "6901"
-KASM_WS_PATH = "/websockify"
-KASM_USER = "kasm_user"
-
 PASSWORD_HASH = os.environ.get("TOAST_PASSWORD_HASH", "")
+OWNER_EMAIL = os.environ.get("TOAST_OWNER_EMAIL", "").strip()
 TRUSTED_GATEWAY = os.environ.get("TOAST_TRUSTED_GATEWAY", "")
+LAUNCHER = os.environ.get("TOAST_LAUNCHER", "http://launcher:8090")
+LAUNCHER_TOKEN = os.environ.get("TOAST_LAUNCHER_TOKEN", "")
 SESSION_COOKIE = "toast_session"
 COOKIE_SECURE = os.environ.get("TOAST_COOKIE_SECURE", "true").lower() != "false"
 PLACEHOLDER_SECRETS = {"", DEFAULT_SECRET_PLACEHOLDER, "replace_this_with_a_long_random_string"}
 
-sessions = auth.Sessions()
-login_throttle = auth.Throttle()
+MAX_MINUTES = int(float(os.environ.get("TOAST_MAX_HOURS", "168")) * 60)
+MIN_MINUTES = 10
+MAX_BROWSERS = int(os.environ.get("TOAST_MAX_BROWSERS", "4"))
+BROWSERS_EACH = int(os.environ.get("TOAST_BROWSERS_PER_CUSTOMER", "1"))
+
+NAMES = {"chrome": "Chrome", "firefox": "Firefox", "brave": "Brave", "edge": "Edge", "chromium": "Chromium",
+         "vivaldi": "Vivaldi", "tor-browser": "Tor Browser", "tor": "Tor Browser"}
+
+# Addresses and accounts are counted apart, so one can be locked without the other.
+login_throttle = accounts.Throttle("login address")
+email_throttle = accounts.Throttle("login account", limit=30)
+signup_throttle = accounts.Throttle("signup", limit=5, window=3600)
+password_throttle = accounts.Throttle("password")
+
 
 def check_config():
     """Refuse to start without real credentials, rather than run open."""
@@ -50,8 +71,159 @@ def check_config():
         problems.append("TOAST_SECRET must be a random string of 32+ characters")
     if not auth.valid_hash(PASSWORD_HASH):
         problems.append("TOAST_PASSWORD_HASH is missing or broken (run: ./toast.sh set-password)")
+    if "@" not in OWNER_EMAIL:
+        problems.append("TOAST_OWNER_EMAIL must be your email address")
+    if len(LAUNCHER_TOKEN) < 32:
+        problems.append("TOAST_LAUNCHER_TOKEN must be a random string of 32+ characters")
+    if payments.key_problem():
+        problems.append(payments.key_problem())
     if problems:
         sys.exit("Not starting:\n  - " + "\n  - ".join(problems))
+
+
+# ---------------------------------------------------------------------------
+# Who may do what
+# ---------------------------------------------------------------------------
+
+# A route that isn't listed here is for the owner only.
+PUBLIC = {"home", "login", "signup", "reset", "rules", "healthz", "static", "stripe_webhook"}
+STARTED = {"verify", "verify_send", "verify_code", "verify_phone", "passkey_options", "passkey_finish", "logout"}
+MEMBER = {"live", "launch", "browser_time", "browser_end", "browser_list", "stream_auth", "time_page", "checkout",
+          "account", "account_settings", "account_password", "account_logout_others",
+          "account_logout_one", "account_delete", "account_export", "passkey_remove"}
+
+
+def has_api_token():
+    supplied = request.headers.get("Authorization", "")
+    return request.path.startswith("/api/") and hmac.compare_digest(
+        supplied.encode(), f"Bearer {TOAST_SECRET}".encode())
+
+
+def client_address():
+    # Only the gateway may say who the visitor is. Anyone else who sends the
+    # header (a compromised profile, say) is counted under their own address.
+    if TRUSTED_GATEWAY and request.remote_addr == TRUSTED_GATEWAY:
+        return request.headers.get("X-Real-IP") or request.remote_addr
+    return request.remote_addr or "unknown"
+
+
+def refuse(status, error, page):
+    if request.method == "GET" and page and not request.path.startswith(("/api/", "/internal/")):
+        return redirect(page)
+    return jsonify(ok=False, error=error), status
+
+
+@app.before_request
+def gatekeeper():
+    g.user = g.login = None
+    if has_api_token():
+        return None
+    # Another site can't add this header without permission, so a form or
+    # script elsewhere can't act as someone who's logged in.
+    if (request.method not in ("GET", "HEAD") and request.endpoint != "stripe_webhook"
+            and request.headers.get("X-Toast") != "1"):
+        return jsonify(ok=False, error="missing X-Toast header"), 403
+    g.user, g.login = accounts.find_login(request.cookies.get(SESSION_COOKIE))
+    if request.endpoint in PUBLIC:
+        return None
+    if not g.user:
+        return refuse(401, "login required", "/login")
+    if request.endpoint in STARTED:
+        return None
+    if next_step(g.user, g.login):
+        return refuse(403, "finish verifying your account", "/verify")
+    if request.endpoint in MEMBER or g.user["role"] == "owner":
+        return None
+    return refuse(404, "not found", None)
+
+
+CSP = ("default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; "
+       "form-action 'self'; object-src 'none'")
+
+
+@app.after_request
+def security_headers(resp):
+    if request.endpoint == "static":
+        resp.headers["Cache-Control"] = "public, max-age=300"
+    else:
+        resp.headers.setdefault("Cache-Control", "no-store")
+    resp.headers.setdefault("Content-Security-Policy", CSP)
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    return resp
+
+
+@app.errorhandler(Problem)
+def problem(e):
+    return jsonify(ok=False, error=str(e)), e.status
+
+
+def origin():
+    """This site as the visitor's browser sees it. The gateway only lets our own hostnames through."""
+    host = request.host.split(":")[0]
+    return f"http://{host}:8081" if host in ("localhost", "127.0.0.1") else f"https://{host}"
+
+
+def form(name, limit=2048):
+    return request.form.get(name, "")[:limit]
+
+
+def form_minutes(name="minutes", low=MIN_MINUTES):
+    try:
+        n = int(form(name))
+    except ValueError:
+        n = -1
+    if not low <= n <= MAX_MINUTES:
+        raise Problem(f"Choose between {low} minutes and {MAX_MINUTES // 60} hours.")
+    return n
+
+
+def confirm_password():
+    """Asked again before anything that could lock someone out of their account."""
+    if password_throttle.blocked(g.user["id"]):
+        raise Problem("Too many wrong passwords. Try again in 15 minutes.", 429)
+    if not auth.verify_password(form("password", 1024), g.user["password"]):
+        password_throttle.fail(g.user["id"])
+        raise Problem("Wrong password.", 403)
+
+
+def next_step(user, login):
+    return accounts.next_step(user, login, public=request.host.split(":")[0] not in ("localhost", "127.0.0.1"))
+
+
+def duration(seconds):
+    seconds = max(int(seconds), 0)
+    h, m = seconds // 3600, seconds % 3600 // 60
+    return f"{h} h {m} min" if h and m else f"{h} h" if h else f"{m} min"
+
+
+app.jinja_env.filters["duration"] = duration
+app.jinja_env.filters["day"] = lambda t: time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t))
+app.jinja_env.globals.update(NAMES=NAMES)
+
+
+@app.context_processor
+def page_context():
+    user = getattr(g, "user", None)
+    inside = bool(user and not next_step(user, g.login))
+    return {"user": user if inside else None, "half_user": user, "is_owner": inside and user["role"] == "owner"}
+
+
+# ---------------------------------------------------------------------------
+# Saved profiles
+# ---------------------------------------------------------------------------
+
+def watched(name, env):
+    """Anything set up to see inside this profile's traffic. Shown to the
+    owner on every page that lists it, so it can't be on without them knowing."""
+    found = []
+    if env.get("SSLKEYLOGFILE"):
+        found.append("traffic keys are being saved")
+    for file, what in (("policy.json", "traffic is sent through a proxy"), ("ca-cert.pem", "an extra certificate is trusted")):
+        if os.path.exists(os.path.join(CAPTURE_DIR, os.path.basename(name), file)):
+            found.append(what)
+    return found
 
 def parse_env(env_list):
     d = {}
@@ -80,8 +252,6 @@ def get_compose_browser_services():
             services[label_map.get("toast.profile", service_name)] = {
                 "service": service_name,
                 "browser": label_map.get("toast.browser", "chrome"),
-                "color": label_map.get("toast.color", "#6B7280"),
-                "icon": label_map.get("toast.icon", "🌐"),
                 "port": label_map.get("toast.port", "6901"),
             }
     except Exception as e:
@@ -91,6 +261,8 @@ def get_compose_browser_services():
 def get_profiles():
     """Combine live Docker containers with profiles only defined in docker-compose.yml
     so undeployed profiles show up instead of silently disappearing."""
+    if FARGATE:
+        return []
     profiles = []
     deployed_names = set()
     try:
@@ -106,8 +278,6 @@ def get_profiles():
             profiles.append({
                 "name": name,
                 "browser": labels.get("toast.browser", "chrome"),
-                "color": labels.get("toast.color", "#6B7280"),
-                "icon": labels.get("toast.icon", "🌐"),
                 "port": labels.get("toast.port", "6901"),
                 "container": c.name,
                 "ip": ip,
@@ -117,6 +287,7 @@ def get_profiles():
                 "lang": env.get("LANG", "en-US"),
                 "tz": env.get("TZ", "UTC"),
                 "vnc_pw": env.get("VNC_PW", ""),
+                "watched": watched(name, env),
             })
     except Exception as e:
         print(f"Docker error: {e}")
@@ -127,8 +298,6 @@ def get_profiles():
         profiles.append({
             "name": name,
             "browser": spec["browser"],
-            "color": spec["color"],
-            "icon": spec["icon"],
             "port": spec["port"],
             "container": None,
             "ip": "",
@@ -138,6 +307,7 @@ def get_profiles():
             "lang": "-",
             "tz": "-",
             "vnc_pw": "",
+            "watched": watched(name, {}),
             "deploy_cmd": f"docker compose up -d {spec['service']}",
         })
 
@@ -158,43 +328,6 @@ def container_action(name, action):
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-def has_api_token():
-    supplied = request.headers.get("Authorization", "")
-    return hmac.compare_digest(supplied.encode(), f"Bearer {TOAST_SECRET}".encode())
-
-def client_address():
-    # Only the gateway may say who the visitor is. Anyone else who sends the
-    # header (a compromised profile, say) is counted under their own address.
-    if TRUSTED_GATEWAY and request.remote_addr == TRUSTED_GATEWAY:
-        return request.headers.get("X-Real-IP") or request.remote_addr
-    return request.remote_addr or "unknown"
-
-# Everything needs a login unless it's listed here, so a new route is
-# private by default.
-PUBLIC_ENDPOINTS = {"login", "healthz"}
-
-@app.before_request
-def require_login():
-    if request.endpoint in PUBLIC_ENDPOINTS or has_api_token():
-        return None
-    if not sessions.valid(request.cookies.get(SESSION_COOKIE)):
-        if request.path == "/" and request.method == "GET":
-            return redirect("/login")
-        return jsonify({"ok": False, "error": "login required"}), 401
-    # Another site can't add this header without permission, so a form or
-    # script elsewhere can't act with the owner's session.
-    if request.method not in ("GET", "HEAD") and request.headers.get("X-Toast") != "1":
-        return jsonify({"ok": False, "error": "missing X-Toast header"}), 403
-    return None
-
-@app.after_request
-def security_headers(resp):
-    resp.headers.setdefault("Cache-Control", "no-store")
-    resp.headers["X-Frame-Options"] = "DENY"
-    resp.headers["X-Content-Type-Options"] = "nosniff"
-    resp.headers["Referrer-Policy"] = "no-referrer"
-    return resp
-
 def get_profile_by_name(name):
     for p in get_profiles():
         if p["name"] == name:
@@ -210,1053 +343,582 @@ def require_running_profile(name):
         return None, (jsonify({"ok": False, "error": "profile is not running"}), 409)
     return p, None
 
-class VNCError(Exception):
-    pass
 
-class WSBridge:
-    """KasmVNC only exposes RFB tunneled inside a WebSocket at /websockify on
-    its HTTPS port (verified — no separate raw VNC TCP port is listening in
-    this image) — the exact same endpoint the browser's own noVNC client
-    connects to, self-signed cert, HTTP Basic Auth on the upgrade request,
-    'binary' subprotocol. vncdotool only speaks plain TCP RFB, so this runs a
-    local per-profile TCP listener that transparently forwards bytes to/from
-    that same WebSocket endpoint — a protocol shim, not an alternate path.
+# ---------------------------------------------------------------------------
+# Throwaway browsers
+# ---------------------------------------------------------------------------
 
-    NOTE: each browser_* service needs VNCOPTIONS=-SecurityTypes None (see
-    docker-compose.yml) because this image's legacy classic-VNC-Auth
-    challenge doesn't validate against VNC_PW (its password file isn't
-    derived from it) — without disabling it, RFB auth fails outright and
-    nothing works, not even screenshots. With it disabled, screenshot
-    capture is fully verified working; mouse/keyboard control endpoints
-    exist and report success but have NOT been confirmed to actually land
-    input on the browser in testing — likely because that same legacy auth
-    layer is also how KasmVNC grants the "owner" (write/input) role from
-    its .kasmpasswd permission model, which a bare RFB connection bypassing
-    it never acquires. Fixing this needs figuring out how KasmVNC ties
-    input authorization to a WS-tunneled RFB session outside that legacy
-    challenge — not yet solved here."""
-
-    def __init__(self):
-        self._loop = asyncio.new_event_loop()
-        threading.Thread(target=self._loop.run_forever, daemon=True).start()
-        self._ports = {}
-        self._lock = threading.Lock()
-
-    def get_local_port(self, name, ip, password):
-        with self._lock:
-            cached = self._ports.get(name)
-        if cached:
-            return cached
-        fut = asyncio.run_coroutine_threadsafe(self._start_server(ip, password), self._loop)
-        local_port = fut.result(timeout=VNC_CONNECT_TIMEOUT)
-        with self._lock:
-            self._ports[name] = local_port
-        return local_port
-
-    def invalidate(self, name):
-        with self._lock:
-            self._ports.pop(name, None)
-
-    async def _start_server(self, ip, password):
-        async def handle(reader, writer):
-            url = f"wss://{ip}:{KASM_INTERNAL_PORT}{KASM_WS_PATH}"
-            auth = base64.b64encode(f"{KASM_USER}:{password}".encode()).decode()
-            ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ssl_ctx.check_hostname = False
-            ssl_ctx.verify_mode = ssl.CERT_NONE
-            try:
-                async with websockets.connect(
-                    url, subprotocols=["binary"],
-                    additional_headers={
-                        "Authorization": f"Basic {auth}",
-                        "Origin": f"https://{ip}:{KASM_INTERNAL_PORT}",
-                    },
-                    ssl=ssl_ctx, max_size=None,
-                ) as ws:
-                    async def tcp_to_ws():
-                        try:
-                            while True:
-                                data = await reader.read(65536)
-                                if not data:
-                                    break
-                                await ws.send(data)
-                        except Exception:
-                            pass
-                    async def ws_to_tcp():
-                        try:
-                            async for msg in ws:
-                                writer.write(msg)
-                                await writer.drain()
-                        except Exception:
-                            pass
-                    await asyncio.gather(tcp_to_ws(), ws_to_tcp())
-            finally:
-                writer.close()
-
-        server = await asyncio.start_server(handle, "127.0.0.1", 0)
-        return server.sockets[0].getsockname()[1]
-
-ws_bridge = WSBridge()
-
-class VNCPool:
-    """Pools RFB (raw VNC, port 5901) connections to each profile's container,
-    reached directly over the toast_net bridge — the same session KasmVNC's own
-    web UI streams over websockets, not a separate automation channel.
-
-    One RLock per profile serializes all operations against that profile's
-    session (screenshot/move/click/type must not interleave on one RFB
-    connection); different profiles run fully concurrently. A daemon thread
-    reaps connections idle past VNC_IDLE_TIMEOUT."""
-
-    def __init__(self, idle_timeout=VNC_IDLE_TIMEOUT):
-        self._idle_timeout = idle_timeout
-        self._dict_lock = threading.Lock()
-        self._locks = {}
-        self._clients = {}
-        threading.Thread(target=self._reap_loop, daemon=True).start()
-
-    def _get_lock(self, name):
-        with self._dict_lock:
-            if name not in self._locks:
-                self._locks[name] = threading.RLock()
-            return self._locks[name]
-
-    def _connect(self, name, host, password):
-        local_port = ws_bridge.get_local_port(name, host, password)
-        vnc_client = vnc_api.connect(f"127.0.0.1::{local_port}", password=password,
-                                      timeout=VNC_CONNECT_TIMEOUT)
-        self._clients[name] = {"client": vnc_client, "last_used": time.time()}
-        return vnc_client
-
-    def invalidate(self, name):
-        entry = self._clients.pop(name, None)
-        if entry:
-            try:
-                entry["client"].disconnect()
-            except Exception:
-                pass
-        ws_bridge.invalidate(name)
-
-    def execute(self, name, host, password, op):
-        lock = self._get_lock(name)
-        with lock:
-            entry = self._clients.get(name)
-            vnc_client = entry["client"] if entry else self._connect(name, host, password)
-            try:
-                result = op(vnc_client)
-                self._clients[name]["last_used"] = time.time()
-                return result
-            except Exception:
-                self.invalidate(name)
-                try:
-                    vnc_client = self._connect(name, host, password)
-                    result = op(vnc_client)
-                    self._clients[name]["last_used"] = time.time()
-                    return result
-                except Exception as e:
-                    raise VNCError(str(e))
-
-    def _reap_loop(self):
-        while True:
-            time.sleep(30)
-            now = time.time()
-            with self._dict_lock:
-                stale = [n for n, e in self._clients.items()
-                         if now - e["last_used"] > self._idle_timeout]
-            for n in stale:
-                print(f"[vnc-pool] idle timeout, disconnecting '{n}'")
-                self.invalidate(n)
-
-vnc_pool = VNCPool()
-
-def _capture_png(vnc_client):
-    fd, path = tempfile.mkstemp(suffix=".png", dir="/tmp")
-    os.close(fd)
+def launcher(method, path, **kw):
     try:
-        vnc_client.captureScreen(path)
-        with open(path, "rb") as f:
-            return f.read()
-    finally:
+        r = requests.request(method, LAUNCHER + path, timeout=90,
+                             headers={"Authorization": f"Bearer {LAUNCHER_TOKEN}"}, **kw)
+        r.raise_for_status()
+        return r.json()
+    except requests.RequestException as e:
+        print(f"[launcher] {method} {path}: {type(e).__name__}", flush=True)
+        return None
+
+
+_catalog = {"at": -1000.0, "list": []}
+
+
+def catalog():
+    if time.monotonic() - _catalog["at"] > 60:
+        found = launcher("GET", "/browsers")
+        if found is not None:
+            _catalog.update(at=time.monotonic(), list=found)
+    return _catalog["list"]
+
+
+def open_browsers(user_id):
+    return accounts.rows("SELECT * FROM browsers WHERE user_id=? AND status IN ('starting','open') ORDER BY started", user_id)
+
+
+def my_browser(sid):
+    row = accounts.one("SELECT * FROM browsers WHERE id=? AND user_id=? AND status='open'", sid, g.user["id"])
+    if not row:
+        raise Problem("That browser has ended.", 404)
+    return row
+
+
+def end_browser(sid, unused=None):
+    """Close it once, give back time that wasn't used, and delete the container."""
+    now = time.time()
+    with accounts.tx() as c:
+        row = c.execute("SELECT b.*, u.role FROM browsers b JOIN users u ON u.id=b.user_id "
+                        "WHERE b.id=? AND b.status IN ('starting','open')", (sid,)).fetchone()
+        if row:
+            c.execute("UPDATE browsers SET status='ended', ends=?, password='' WHERE id=?", (now, sid))
+            left = unused if unused is not None else int((row["ends"] or now) - now)
+            if row["role"] != "owner" and left > 0:
+                accounts.post(c, row["user_id"], left, "unused time", "end:" + sid)
+    _stream_cache.pop(sid, None)
+    _warming.pop(sid, None)
+    launcher("DELETE", "/sessions/" + sid)  # if this fails, the housekeeper tries again
+
+
+@app.route("/api/browsers", methods=["GET"])
+def browser_list():
+    now = time.time()
+    return jsonify(ok=True, balance=max(accounts.balance(g.user["id"]), 0), browsers=[
+        {"id": b["id"], "browser": b["browser"], "status": b["status"],
+         "left": None if b["ends"] is None else max(int(b["ends"] - now), 0)} for b in open_browsers(g.user["id"])])
+
+
+@app.route("/api/browsers", methods=["POST"])
+def launch():
+    user, browser = g.user, form("browser")
+    if browser not in catalog():
+        raise Problem("That browser isn't available.")
+    no_limit = user["role"] == "owner" and form("minutes") == "0"
+    seconds = None if no_limit else form_minutes() * 60
+    sid, password, now = "s" + secrets.token_hex(8), secrets.token_hex(24), time.time()
+    with accounts.tx() as c:
+        count = "SELECT count(*) n FROM browsers WHERE status IN ('starting','open')"
+        if user["role"] != "owner" and c.execute(count + " AND user_id=?", (user["id"],)).fetchone()["n"] >= BROWSERS_EACH:
+            raise Problem("You already have a browser open. End it first.", 409)
+        if c.execute(count).fetchone()["n"] >= MAX_BROWSERS:
+            raise Problem("All browsers are in use right now. Try again soon.", 503)
+        if seconds:
+            accounts.spend(c, user, seconds, "start:" + sid)
+            c.execute("UPDATE users SET minutes=? WHERE id=?", (seconds // 60, user["id"]))
+        c.execute("INSERT INTO browsers (id,user_id,browser,status,started,ends,password) VALUES (?,?,?,'starting',?,?,?)",
+                  (sid, user["id"], browser, now, now + seconds if seconds else None, password))
+    made = launcher("POST", "/sessions", json={"id": sid, "browser": browser, "password": password})
+    if not made:
+        end_browser(sid, unused=seconds or 0)
+        raise Problem("The browser could not start. Your time was not used.", 502)
+    now = time.time()  # the clock starts once the browser exists
+    if made.get("state") == "starting":
+        _warming[sid] = (now, now)
+    accounts.run("UPDATE browsers SET status='open', ip=?, started=?, ends=? WHERE id=? AND status='starting'",
+                 made["ip"], now, now + seconds if seconds else None, sid)
+    return jsonify(ok=True, next=f"/live/{sid}")
+
+
+@app.route("/api/browsers/<sid>/time", methods=["POST"])
+def browser_time(sid):
+    """Add time to a running browser."""
+    b, extra = my_browser(sid), form_minutes(low=1) * 60
+    if b["ends"] is None:
+        raise Problem("This browser has no time limit.")
+    with accounts.tx() as c:
+        b = c.execute("SELECT * FROM browsers WHERE id=? AND status='open'", (sid,)).fetchone()
+        if not b or b["ends"] <= time.time():
+            raise Problem("That browser has ended.", 404)
+        if b["ends"] + extra - time.time() > MAX_MINUTES * 60:
+            raise Problem(f"A browser can run for up to {MAX_MINUTES // 60} hours at a time.")
+        accounts.spend(c, g.user, extra, "add:" + secrets.token_hex(8))
+        c.execute("UPDATE browsers SET ends=ends+? WHERE id=?", (extra, sid))
+    return jsonify(ok=True, left=int(b["ends"] + extra - time.time()))
+
+
+@app.route("/api/browsers/<sid>/end", methods=["POST"])
+def browser_end(sid):
+    my_browser(sid)
+    end_browser(sid)
+    return jsonify(ok=True, next="/")
+
+
+@app.route("/api/timer/<name>", methods=["POST"])
+def profile_timer(name):
+    """Stop a saved profile after a while. 0 minutes means no limit."""
+    p, err = require_running_profile(name)
+    if err:
+        return err
+    if form("add"):
+        extra = form_minutes("add", low=1) * 60
+        accounts.run("UPDATE timers SET ends=ends+? WHERE profile=?", extra, name)
+    elif form("minutes") == "0":
+        accounts.run("DELETE FROM timers WHERE profile=?", name)
+    else:
+        accounts.run("INSERT OR REPLACE INTO timers VALUES (?,?)", name, time.time() + form_minutes(low=1) * 60)
+    t = accounts.one("SELECT ends FROM timers WHERE profile=?", name)
+    return jsonify(ok=True, left=int(t["ends"] - time.time()) if t else None)
+
+
+# Fargate browsers take a minute or two to start. Nobody pays for that wait.
+_warming, WARM_LIMIT = {}, 300  # id: (when it began, when its clock was last put back)
+
+
+def hold_clocks(states):
+    now = time.time()
+    for sid in {s for s, state in states.items() if state == "starting"} | set(_warming):
+        began, last = _warming.get(sid, (now, now))
+        if sid not in states and now - last < 30:
+            continue  # just made, so not in AWS's list yet
+        accounts.run("UPDATE browsers SET started=started+?, ends=ends+? WHERE id=? AND status='open'", now - last, now - last, sid)
+        if states.get(sid) == "starting":
+            _warming[sid] = (began, now)
+        else:
+            _warming.pop(sid, None)
+        if sid not in states or (states[sid] == "starting" and now - began > WARM_LIMIT):
+            end_browser(sid)  # it never started, so all the time goes back
+
+
+def housekeeping():
+    running = launcher("GET", "/sessions")
+    if running is not None:
+        hold_clocks(running)
+    now = time.time()
+    for b in accounts.rows("SELECT id FROM browsers WHERE status='open' AND ends <= ?", now):
+        end_browser(b["id"])
+    for t in accounts.rows("SELECT profile FROM timers WHERE ends <= ?", now):
+        p = get_profile_by_name(t["profile"])
+        if not p or not p["running"] or container_action(p["container"], "stop")["ok"]:
+            accounts.run("DELETE FROM timers WHERE profile=?", t["profile"])
+    if running is not None:
+        for b in accounts.rows("SELECT id,status,started,ends FROM browsers WHERE status IN ('starting','open')"):
+            died = b["status"] == "open" and running.get(b["id"]) not in ("running", "starting") and now - b["started"] > 30
+            stuck = b["status"] == "starting" and now - b["started"] > 180
+            if died or stuck:
+                end_browser(b["id"])
+        for sid in running:
+            if not accounts.one("SELECT 1 FROM browsers WHERE id=? AND status IN ('starting','open')", sid):
+                launcher("DELETE", "/sessions/" + sid)
+
+
+def housekeeper():
+    turn = 0
+    while True:
         try:
-            os.remove(path)
-        except OSError:
-            pass
+            housekeeping()
+            if turn % 8 == 0:
+                payments.settle_pending()
+        except Exception as e:
+            print(f"[housekeeping] {type(e).__name__}: {e}", flush=True)
+        turn += 1
+        time.sleep(15)
+
+
+# ---------------------------------------------------------------------------
+# Sign up, log in, verify
+# ---------------------------------------------------------------------------
+
+def log_in(user_id):
+    token = accounts.start_login(user_id, request.headers.get("User-Agent", ""))
+    user, login = accounts.find_login(token)
+    resp = jsonify(ok=True, next="/verify" if next_step(user, login) else "/")
+    resp.set_cookie(SESSION_COOKIE, token, httponly=True, secure=COOKIE_SECURE, samesite="Lax", max_age=accounts.LOGIN_MAX)
+    return resp
 
-def _type_text(vnc_client, text):
-    for ch in text:
-        vnc_client.keyPress("minus" if ch == "-" else ch)
-
-DASHBOARD_HTML = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Toast Browser</title>
-<style>
-  :root {
-    --bg: #0a0a0f;
-    --surface: #12121a;
-    --surface2: #1a1a26;
-    --border: rgba(255,255,255,0.07);
-    --text: #e8e8f0;
-    --muted: #6b6b8a;
-    --accent: #7c6cfc;
-    --green: #22d3a0;
-    --red: #f4476b;
-    --mono: 'Space Mono', ui-monospace, monospace;
-    --sans: 'DM Sans', system-ui, sans-serif;
-  }
-
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-
-  body {
-    background: var(--bg);
-    color: var(--text);
-    font-family: var(--sans);
-    min-height: 100vh;
-    background-image:
-      radial-gradient(ellipse 60% 40% at 70% 10%, rgba(124,108,252,0.08) 0%, transparent 60%),
-      radial-gradient(ellipse 40% 30% at 10% 80%, rgba(34,211,160,0.05) 0%, transparent 50%);
-  }
-
-  header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 24px 40px;
-    border-bottom: 1px solid var(--border);
-    backdrop-filter: blur(8px);
-    position: sticky;
-    top: 0;
-    z-index: 100;
-    background: rgba(10,10,15,0.85);
-  }
-
-  .logo {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-  }
-
-  .logo-mark {
-    width: 36px; height: 36px;
-    background: linear-gradient(135deg, var(--accent), var(--green));
-    border-radius: 10px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 18px;
-  }
-
-  .logo-text {
-    font-family: var(--mono);
-    font-size: 15px;
-    font-weight: 700;
-    letter-spacing: 0.05em;
-  }
-
-  .logo-sub {
-    font-size: 11px;
-    color: var(--muted);
-    font-family: var(--mono);
-    letter-spacing: 0.1em;
-    text-transform: uppercase;
-  }
-
-  .header-meta {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--muted);
-    display: flex;
-    align-items: center;
-    gap: 16px;
-  }
-
-  .status-dot {
-    width: 6px; height: 6px;
-    border-radius: 50%;
-    background: var(--green);
-    box-shadow: 0 0 6px var(--green);
-    display: inline-block;
-    margin-right: 5px;
-  }
-
-  main {
-    max-width: 1200px;
-    margin: 0 auto;
-    padding: 48px 40px;
-  }
-
-  .section-header {
-    margin-bottom: 28px;
-    display: flex;
-    align-items: baseline;
-    gap: 12px;
-  }
-
-  .section-title {
-    font-family: var(--mono);
-    font-size: 12px;
-    text-transform: uppercase;
-    letter-spacing: 0.15em;
-    color: var(--muted);
-  }
-
-  .section-line {
-    flex: 1;
-    height: 1px;
-    background: var(--border);
-  }
-
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-    gap: 16px;
-    margin-bottom: 60px;
-  }
-
-  .card {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 24px;
-    position: relative;
-    overflow: hidden;
-    transition: border-color 0.2s, transform 0.15s;
-    cursor: default;
-  }
-
-  .card:hover {
-    border-color: rgba(255,255,255,0.14);
-    transform: translateY(-1px);
-  }
-
-  .card::before {
-    content: '';
-    position: absolute;
-    top: 0; left: 0; right: 0;
-    height: 2px;
-    background: var(--profile-color);
-    opacity: 0.8;
-  }
-
-  .card-top {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    margin-bottom: 20px;
-  }
-
-  .profile-icon {
-    width: 48px; height: 48px;
-    border-radius: 12px;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 22px;
-    background: color-mix(in srgb, var(--profile-color) 12%, transparent);
-    border: 1px solid color-mix(in srgb, var(--profile-color) 25%, transparent);
-  }
-
-  .badge {
-    font-family: var(--mono);
-    font-size: 10px;
-    padding: 4px 8px;
-    border-radius: 20px;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    font-weight: 700;
-  }
-
-  .badge-running {
-    background: rgba(34,211,160,0.12);
-    color: var(--green);
-    border: 1px solid rgba(34,211,160,0.25);
-  }
-
-  .badge-stopped {
-    background: rgba(107,107,138,0.12);
-    color: var(--muted);
-    border: 1px solid rgba(107,107,138,0.2);
-  }
-
-  .badge-undeployed {
-    background: rgba(244,71,107,0.08);
-    color: var(--red);
-    border: 1px dashed rgba(244,71,107,0.3);
-  }
-
-  .card-undeployed { opacity: 0.75; }
-
-  .deploy-hint {
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--muted);
-    background: var(--surface2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
-    margin: 16px 0;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    word-break: break-all;
-  }
-
-  .profile-name {
-    font-size: 18px;
-    font-weight: 600;
-    margin-bottom: 4px;
-    text-transform: capitalize;
-  }
-
-  .profile-meta {
-    font-family: var(--mono);
-    font-size: 11px;
-    color: var(--muted);
-    display: flex;
-    gap: 12px;
-  }
-
-  .profile-meta span {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .fingerprint-block {
-    background: var(--surface2);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 12px 14px;
-    margin: 16px 0;
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--muted);
-    line-height: 1.8;
-  }
-
-  .fp-row {
-    display: flex;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .fp-key { color: var(--muted); }
-  .fp-val { color: var(--text); opacity: 0.7; }
-
-  .login-block {
-    background: color-mix(in srgb, var(--accent) 6%, var(--surface2));
-    border: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border));
-    border-radius: 10px;
-    padding: 12px 14px;
-    margin: 0 0 16px;
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--muted);
-    line-height: 1.8;
-  }
-
-  .pw-mask {
-    cursor: pointer;
-    user-select: none;
-    letter-spacing: 1px;
-  }
-
-  .copy-btn {
-    background: transparent;
-    border: none;
-    color: var(--muted);
-    cursor: pointer;
-    font-size: 11px;
-    padding: 0 0 0 8px;
-    line-height: 1;
-  }
-
-  .copy-btn:hover { color: var(--accent); }
-
-  .actions {
-    display: flex;
-    gap: 8px;
-    margin-top: 16px;
-  }
-
-  .btn {
-    flex: 1;
-    padding: 9px 0;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: transparent;
-    color: var(--text);
-    font-family: var(--mono);
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-    cursor: pointer;
-    transition: all 0.15s;
-    text-decoration: none;
-    display: flex; align-items: center; justify-content: center;
-    gap: 5px;
-  }
-
-  .btn:hover {
-    background: rgba(255,255,255,0.05);
-    border-color: rgba(255,255,255,0.15);
-  }
-
-  .btn-open {
-    background: color-mix(in srgb, var(--profile-color) 12%, transparent);
-    border-color: color-mix(in srgb, var(--profile-color) 30%, transparent);
-    color: var(--profile-color);
-  }
-
-  .btn-open:hover {
-    background: color-mix(in srgb, var(--profile-color) 20%, transparent);
-  }
-
-  .btn-stop { color: var(--red); }
-  .btn-stop:hover { border-color: rgba(244,71,107,0.3); background: rgba(244,71,107,0.07); }
-
-  .btn-start { color: var(--green); }
-  .btn-start:hover { border-color: rgba(34,211,160,0.3); background: rgba(34,211,160,0.07); }
-
-  .privacy-panel {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 28px 32px;
-    margin-bottom: 40px;
-  }
-
-  .privacy-title {
-    font-family: var(--mono);
-    font-size: 13px;
-    font-weight: 700;
-    margin-bottom: 6px;
-    display: flex; align-items: center; gap: 8px;
-  }
-
-  .privacy-desc {
-    font-size: 13px;
-    color: var(--muted);
-    line-height: 1.6;
-    margin-bottom: 20px;
-    max-width: 700px;
-  }
-
-  .principles {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-    gap: 12px;
-  }
-
-  .principle {
-    background: var(--surface2);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 14px;
-    font-size: 12px;
-  }
-
-  .principle-icon { font-size: 18px; margin-bottom: 6px; }
-  .principle-title { font-weight: 600; margin-bottom: 3px; }
-  .principle-text { color: var(--muted); font-size: 11px; line-height: 1.5; }
-
-  .add-card {
-    background: transparent;
-    border: 1px dashed rgba(255,255,255,0.1);
-    border-radius: 16px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-    padding: 40px;
-    cursor: pointer;
-    transition: all 0.2s;
-    color: var(--muted);
-    text-decoration: none;
-    min-height: 200px;
-    font-family: var(--mono);
-    font-size: 11px;
-    text-transform: uppercase;
-    letter-spacing: 0.1em;
-  }
-
-  .add-card:hover {
-    border-color: rgba(124,108,252,0.3);
-    background: rgba(124,108,252,0.04);
-    color: var(--accent);
-  }
-
-  .add-icon {
-    font-size: 28px;
-    opacity: 0.4;
-  }
-
-  footer {
-    border-top: 1px solid var(--border);
-    padding: 20px 40px;
-    font-family: var(--mono);
-    font-size: 10px;
-    color: var(--muted);
-    display: flex;
-    justify-content: space-between;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-  }
-
-  .tag {
-    font-family: var(--mono);
-    font-size: 9px;
-    padding: 2px 6px;
-    background: rgba(124,108,252,0.1);
-    color: var(--accent);
-    border-radius: 4px;
-    border: 1px solid rgba(124,108,252,0.2);
-  }
-
-  @media (max-width: 640px) {
-    header, main, footer { padding-left: 20px; padding-right: 20px; }
-    .grid { grid-template-columns: 1fr; }
-    .header-meta { display: none; }
-  }
-
-  .switcher { margin-bottom: 40px; }
-
-  .switcher-strip {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 8px;
-    margin-bottom: 10px;
-    position: sticky;
-    top: 88px;
-    z-index: 90;
-    overflow-x: auto;
-  }
-
-  .switcher-item {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 2px;
-    width: 52px;
-    flex-shrink: 0;
-    padding: 8px 0;
-    border-radius: 8px;
-    border: 1px solid transparent;
-    background: transparent;
-    cursor: pointer;
-    color: var(--text);
-    font-family: var(--sans);
-  }
-
-  .switcher-item:hover { background: rgba(255,255,255,0.05); }
-
-  .switcher-item.active {
-    border-color: color-mix(in srgb, var(--profile-color) 40%, transparent);
-    background: color-mix(in srgb, var(--profile-color) 14%, transparent);
-  }
-
-  .switcher-item-disabled { opacity: 0.3; cursor: not-allowed; }
-
-  .switcher-icon { font-size: 18px; }
-  .switcher-key { font-family: var(--mono); font-size: 9px; color: var(--muted); }
-  .switcher-spacer { flex: 1; }
-
-  .workspace-frame-wrap {
-    position: relative;
-    min-height: 640px;
-    border-radius: 16px;
-    overflow: hidden;
-    border: 1px solid var(--border);
-    background: var(--surface);
-  }
-
-  .workspace-iframe {
-    width: 100%;
-    height: 640px;
-    border: 0;
-    display: block;
-  }
-
-  .workspace-empty, .workspace-fallback {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 16px;
-    height: 640px;
-    color: var(--muted);
-    font-family: var(--mono);
-    font-size: 12px;
-    text-align: center;
-    padding: 40px;
-  }
-
-  .workspace-fallback p { max-width: 420px; line-height: 1.6; }
-</style>
-</head>
-<body>
-
-<header>
-  <div class="logo">
-    <div class="logo-mark">🍞</div>
-    <div>
-      <div class="logo-text">TOAST BROWSER</div>
-      <div class="logo-sub">Isolated Profile Manager</div>
-    </div>
-  </div>
-  <div class="header-meta">
-    <span><span class="status-dot"></span> self-hosted</span>
-    <span>{{ profiles|length }} profiles</span>
-    <span>{{ profiles|selectattr('running')|list|length }} active</span>
-  </div>
-  <button class="btn" style="flex:none; padding:10px 16px" onclick="logout()">Log out</button>
-</header>
-
-<main>
-
-  {% set switchable = profiles|selectattr('deployed')|list %}
-  {% if switchable %}
-  <div class="switcher" id="switcher">
-    <div class="switcher-strip" id="switcher-strip">
-      {% for p in switchable %}
-      <button class="switcher-item {{ '' if p.running else 'switcher-item-disabled' }}"
-              style="--profile-color: {{ p.color }}"
-              data-name="{{ p.name }}"
-              {{ 'disabled' if not p.running }}
-              onclick="switchProfile('{{ p.name }}')"
-              title="{{ p.name }} (press {{ loop.index }})">
-        <span class="switcher-icon">{{ p.icon }}</span>
-        <span class="switcher-key">{{ loop.index }}</span>
-      </button>
-      {% endfor %}
-      <div class="switcher-spacer"></div>
-      <a id="switcher-newtab" class="btn" target="_blank" style="max-width:160px; flex:none;">↗ Open in new tab</a>
-    </div>
-
-    <div class="workspace-frame-wrap" id="workspace-wrap">
-      <div class="workspace-empty" id="workspace-empty">
-        Select a profile above (or press 1–{{ switchable|length }}) to view it here.
-      </div>
-      <iframe id="workspace-frame" class="workspace-iframe" style="display:none;"
-              allow="clipboard-read; clipboard-write"></iframe>
-      <div class="workspace-fallback" id="workspace-fallback" style="display:none;">
-        <p>This profile hasn't loaded here yet — likely its self-signed certificate hasn't
-        been trusted in this browser, or KasmVNC's login hasn't been accepted once.</p>
-        <a id="workspace-fallback-link" class="btn btn-open" target="_blank">↗ Open once in a new tab to trust it, then come back</a>
-      </div>
-    </div>
-  </div>
-  {% endif %}
-
-  <div class="privacy-panel">
-    <div class="privacy-title">🔐 Fingerprint Isolation Architecture</div>
-    <div class="privacy-desc">
-      Each profile runs in its own Docker container with a separate filesystem, network stack, and browser state.
-      Profiles cannot share cookies, storage, or canvas/WebGL fingerprints. No cross-profile association is possible at the OS level.
-    </div>
-    <div class="principles">
-      <div class="principle">
-        <div class="principle-icon">🗂️</div>
-        <div class="principle-title">Separate Volumes</div>
-        <div class="principle-text">Each profile has its own Docker volume — cookies, history, and storage never mix.</div>
-      </div>
-      <div class="principle">
-        <div class="principle-icon">🌐</div>
-        <div class="principle-title">Network Isolation</div>
-        <div class="principle-text">Each container gets its own IP on the toast_net bridge. No shared sockets.</div>
-      </div>
-      <div class="principle">
-        <div class="principle-icon">🖥️</div>
-        <div class="principle-title">VNC Streaming</div>
-        <div class="principle-text">Browser runs headless in container, streamed via KasmVNC — your local browser sees only pixels.</div>
-      </div>
-      <div class="principle">
-        <div class="principle-icon">🧬</div>
-        <div class="principle-title">Locale Spoofing</div>
-        <div class="principle-text">Each profile uses a different timezone and language setting for distinct fingerprints.</div>
-      </div>
-      <div class="principle">
-        <div class="principle-icon">🗑️</div>
-        <div class="principle-title">Disposable Mode</div>
-        <div class="principle-text">Stop a container and its ephemeral state is gone. Persistent profiles are opt-in via volumes.</div>
-      </div>
-      <div class="principle">
-        <div class="principle-icon">🔒</div>
-        <div class="principle-title">No Shared Secrets</div>
-        <div class="principle-text">Each profile has its own VNC password. The dashboard signs you in without ever sending it to your browser.</div>
-      </div>
-    </div>
-  </div>
-
-  <div class="section-header">
-    <span class="section-title">Browser Profiles</span>
-    <div class="section-line"></div>
-  </div>
-
-  <div class="grid" id="profiles-grid">
-    {% for p in profiles %}
-    <div class="card {{ 'card-undeployed' if not p.deployed }}" style="--profile-color: {{ p.color }}">
-      <div class="card-top">
-        <div class="profile-icon">{{ p.icon }}</div>
-        {% if not p.deployed %}
-        <span class="badge badge-undeployed">⚠ not deployed</span>
-        {% else %}
-        <span class="badge {{ 'badge-running' if p.running else 'badge-stopped' }}">
-          {{ '● running' if p.running else '○ stopped' }}
-        </span>
-        {% endif %}
-      </div>
-
-      <div class="profile-name">{{ p.name }}</div>
-      <div class="profile-meta">
-        <span>🌍 {{ p.browser }}</span>
-        <span>⚡ :{{ p.port }}</span>
-        <span class="tag">isolated</span>
-      </div>
-
-      {% if not p.deployed %}
-      <div class="deploy-hint">
-        <span id="cmd-{{ p.name }}">{{ p.deploy_cmd }}</span>
-        <button class="copy-btn" onclick="copyPw(this, '{{ p.deploy_cmd }}')" title="copy command">📋</button>
-      </div>
-      <div class="fingerprint-block">
-        <div class="fp-row"><span class="fp-key">status</span><span class="fp-val">defined in docker-compose.yml, container not created yet</span></div>
-      </div>
-      {% else %}
-      <div class="fingerprint-block">
-        <div class="fp-row"><span class="fp-key">locale</span><span class="fp-val">{{ p.lang }}</span></div>
-        <div class="fp-row"><span class="fp-key">timezone</span><span class="fp-val">{{ p.tz }}</span></div>
-        <div class="fp-row"><span class="fp-key">storage</span><span class="fp-val">isolated volume</span></div>
-      </div>
-      {% endif %}
-
-      <div class="actions">
-        {% if not p.deployed %}
-        <span class="btn" style="opacity:0.5; cursor:default;" title="run the command above on the host">not deployed</span>
-        {% elif p.running %}
-        <a href="{{ stream_url(p.name) }}" target="_blank" rel="noopener" class="btn btn-open">↗ Open</a>
-        <button class="btn btn-stop" onclick="containerAction('{{ p.container }}', 'stop')">■ Stop</button>
-        <button class="btn" onclick="containerAction('{{ p.container }}', 'restart')">↺</button>
-        {% else %}
-        <button class="btn btn-start" onclick="containerAction('{{ p.container }}', 'start')">▶ Start</button>
-        {% endif %}
-      </div>
-    </div>
-    {% endfor %}
-
-    <a href="#" class="add-card" onclick="alert('Edit docker-compose.yml to add profiles, then run: docker compose up -d')">
-      <div class="add-icon">+</div>
-      <span>Add Profile</span>
-      <span style="opacity:0.5; font-size:9px;">edit docker-compose.yml</span>
-    </a>
-  </div>
-
-</main>
-
-<footer>
-  <span>Toast Browser — Self-Hosted · Open Source</span>
-  <span>All browsing isolated in Docker containers · No telemetry · No cloud · No subscription</span>
-</footer>
-
-<script>
-const TOAST_PROFILES = {{ profiles_data|tojson }};
-
-async function apiFetch(url, opts = {}) {
-  opts.headers = Object.assign({}, opts.headers, {'X-Toast': '1'});
-  const res = await fetch(url, opts);
-  if (res.status === 401) location.href = '/login';
-  return res;
-}
-
-async function logout() {
-  await apiFetch('/logout', { method: 'POST' });
-  location.href = '/login';
-}
-
-async function containerAction(name, action) {
-  const btn = event.target;
-  btn.disabled = true;
-  btn.textContent = '...';
-  try {
-    const res = await apiFetch(`/api/container/${name}/${action}`, { method: 'POST' });
-    const data = await res.json();
-    if (data.ok) {
-      setTimeout(() => location.reload(), 1500);
-    } else {
-      alert('Error: ' + (data.error || 'unknown'));
-      btn.disabled = false;
-    }
-  } catch(e) {
-    alert('Request failed: ' + e.message);
-    btn.disabled = false;
-  }
-}
-
-function copyPw(btn, pw) {
-  navigator.clipboard.writeText(pw).then(() => {
-    const orig = btn.textContent;
-    btn.textContent = '✓';
-    setTimeout(() => btn.textContent = orig, 1200);
-  });
-}
-
-let activeProfile = null;
-let loadWatchdog = null;
-
-function profileByName(name) { return TOAST_PROFILES.find(p => p.name === name); }
-
-function switchProfile(name) {
-  const p = profileByName(name);
-  if (!p || !p.running) return;
-  activeProfile = name;
-  localStorage.setItem('toast_last_profile', name);
-
-  document.querySelectorAll('.switcher-item').forEach(el =>
-    el.classList.toggle('active', el.dataset.name === name));
-
-  const url = p.url;
-  document.getElementById('switcher-newtab').href = url;
-  document.getElementById('workspace-fallback-link').href = url;
-
-  const frame = document.getElementById('workspace-frame');
-  const empty = document.getElementById('workspace-empty');
-  const fallback = document.getElementById('workspace-fallback');
-
-  empty.style.display = 'none';
-  fallback.style.display = 'none';
-  frame.style.display = 'block';
-  frame.dataset.loaded = 'false';
-  frame.src = url;
-
-  clearTimeout(loadWatchdog);
-  loadWatchdog = setTimeout(() => {
-    if (frame.dataset.loaded !== 'true') {
-      frame.style.display = 'none';
-      fallback.style.display = 'flex';
-    }
-  }, 4000);
-}
-
-document.addEventListener('DOMContentLoaded', () => {
-  const frame = document.getElementById('workspace-frame');
-  if (!frame) return;
-  frame.addEventListener('load', () => { frame.dataset.loaded = 'true'; });
-
-  const last = localStorage.getItem('toast_last_profile');
-  const lastProfile = last ? profileByName(last) : null;
-  if (lastProfile && lastProfile.running) switchProfile(last);
-});
-
-window.addEventListener('keydown', (e) => {
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
-  const deployed = TOAST_PROFILES.filter(p => p.deployed);
-  const n = parseInt(e.key, 10);
-  if (!Number.isNaN(n) && n >= 1 && n <= deployed.length) {
-    switchProfile(deployed[n - 1].name);
-  }
-});
-</script>
-
-</body>
-</html>"""
-
-LOGIN_HTML = """<!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Log in - Toast Browser</title>
-<style>
-  body { background:#0a0a0f; color:#e8e8f0; font:16px system-ui,sans-serif; min-height:100vh; margin:0; display:grid; place-items:center; }
-  form { width:min(320px, 88vw); display:grid; gap:14px; }
-  h1 { font-size:20px; margin:0 0 6px; }
-  input, button { font:inherit; padding:12px; border-radius:10px; }
-  input { background:#12121a; color:inherit; border:1px solid #6b6b8a; }
-  button { background:#7c6cfc; color:#0a0a0f; font-weight:600; border:0; cursor:pointer; }
-  :focus-visible { outline:3px solid #22d3a0; outline-offset:2px; }
-  .error { color:#ff8ba3; margin:0; }
-</style></head><body>
-<form method="post" action="/login">
-  <h1>Toast Browser</h1>
-  {% if error %}<p class="error" role="alert">{{ error }}</p>{% endif %}
-  <label for="password">Password</label>
-  <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
-  <button type="submit">Log in</button>
-</form></body></html>"""
 
 @app.route("/healthz")
 def healthz():
     return "ok"
 
+
+@app.route("/rules")
+def rules():
+    return render_template("rules.html")
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "GET":
-        if sessions.valid(request.cookies.get(SESSION_COOKIE)):
-            return redirect("/")
-        return render_template_string(LOGIN_HTML, error=None)
-    who = client_address()
-    if login_throttle.blocked(who):
+        return redirect("/") if g.user else render_template("login.html")
+    who, email = client_address(), form("email").strip().lower()
+    # The limit per email slows down guessing from many addresses. An account with
+    # a passkey is safe from that, and mustn't be locked out by a stranger's guesses.
+    if login_throttle.blocked(who) or (email_throttle.blocked(email) and not accounts.email_has_passkey(email)):
         print(f"[login] throttled {who}", flush=True)
-        return render_template_string(
-            LOGIN_HTML, error="Too many wrong passwords. Try again in 15 minutes."), 429
-    if not auth.verify_password(request.form.get("password", "")[:1024], PASSWORD_HASH):
+        raise Problem("Too many wrong passwords. Try again in 15 minutes.", 429)
+    user = accounts.check_password(email, form("password", 1024))
+    if not user:
         login_throttle.fail(who)
+        email_throttle.fail(email)
         print(f"[login] wrong password from {who}", flush=True)
-        return render_template_string(LOGIN_HTML, error="Wrong password."), 401
+        raise Problem("Wrong email or password.", 401)
     login_throttle.clear(who)
     print(f"[login] ok from {who}", flush=True)
-    resp = redirect("/")
-    resp.set_cookie(SESSION_COOKIE, sessions.create(), httponly=True,
-                    secure=COOKIE_SECURE, samesite="Lax", max_age=12 * 3600)
-    return resp
+    return log_in(user["id"])
+
+
+@app.route("/signup", methods=["GET", "POST"])
+def signup():
+    if request.method == "GET":
+        return redirect("/") if g.user else render_template("signup.html", open=accounts.signup_open())
+    who = client_address()
+    if signup_throttle.blocked(who):
+        raise Problem("Too many sign-ups from here. Try again in an hour.", 429)
+    signup_throttle.fail(who)
+    return log_in(accounts.sign_up(form("email"), form("password", 2048), form("rules") == "yes"))
+
+
+@app.route("/reset", methods=["GET", "POST"])
+def reset():
+    if request.method == "GET":
+        return render_template("reset.html", open=accounts.mail_ready())
+    who = client_address()
+    if signup_throttle.blocked("reset " + who):
+        raise Problem("Too many tries. Try again in an hour.", 429)
+    user = accounts.one("SELECT * FROM users WHERE email=? AND email_ok=1", form("email").strip())
+    if not form("code"):
+        signup_throttle.fail("reset " + who)
+        if user:
+            # In the background, so the answer takes the same time either way.
+            threading.Thread(target=_quiet_send, args=(user, "reset"), daemon=True).start()
+        return jsonify(ok=True, message="If there's an account for that email, a code is on its way.")
+    accounts.check_new_password(form("password", 2048))
+    try:
+        if not user:
+            raise Problem("That code is wrong or expired. Try again, or send a new one.")
+        accounts.check_code(user, "reset", form("code"))
+    except Problem:
+        signup_throttle.fail("reset " + who)
+        raise
+    accounts.set_password(user["id"], form("password", 2048))
+    return jsonify(ok=True, next="/login")
+
+
+def _quiet_send(user, kind):
+    try:
+        accounts.send_code(user, kind)
+    except Problem as e:
+        print(f"[reset] {e}", flush=True)
+
 
 @app.route("/logout", methods=["POST"])
 def logout():
-    sessions.end(request.cookies.get(SESSION_COOKIE))
-    resp = jsonify({"ok": True})
+    accounts.run("DELETE FROM logins WHERE key=?", g.login["key"])
+    resp = jsonify(ok=True, next="/login")
     resp.delete_cookie(SESSION_COOKIE)
     return resp
+
+
+@app.route("/verify")
+def verify():
+    step = next_step(g.user, g.login)
+    return render_template("verify.html", step=step) if step else redirect("/")
+
+
+@app.route("/verify/phone", methods=["POST"])
+def verify_phone():
+    accounts.set_phone(g.user, form("phone"))
+    accounts.send_code(accounts.one("SELECT * FROM users WHERE id=?", g.user["id"]), "phone")
+    return jsonify(ok=True, message="Code sent.")
+
+
+@app.route("/verify/send", methods=["POST"])
+def verify_send():
+    if g.user["email_ok"]:
+        raise Problem("Your email is already verified.", 409)
+    accounts.send_code(g.user, "email")
+    return jsonify(ok=True, message="Code sent.")
+
+
+@app.route("/verify/code", methods=["POST"])
+def verify_code():
+    kind = next_step(g.user, g.login)
+    if kind not in ("email", "phone"):
+        raise Problem("Nothing to verify.", 409)
+    accounts.check_code(g.user, kind, form("code"))
+    try:
+        accounts.run(f"UPDATE users SET {kind}_ok=1 WHERE id=?", g.user["id"])
+    except sqlite3.IntegrityError:
+        raise Problem("That phone can't be used.", 409)
+    return jsonify(ok=True, next="/verify")
+
+
+@app.route("/passkey/options", methods=["POST"])
+def passkey_options():
+    step, uid, rp = next_step(g.user, g.login), g.user["id"], request.host.split(":")[0]
+    keys = [wa.PublicKeyCredentialDescriptor(id=webauthn.base64url_to_bytes(k["id"]))
+            for k in accounts.rows("SELECT id FROM passkeys WHERE user_id=?", uid)]
+    if step == "use-passkey":
+        o = webauthn.generate_authentication_options(rp_id=rp, allow_credentials=keys,
+                                                     user_verification=wa.UserVerificationRequirement.REQUIRED)
+        accounts.set_challenge(g.login["key"], o.challenge, "use")
+    elif step in (None, "add-passkey"):
+        if step is None:
+            confirm_password()
+        o = webauthn.generate_registration_options(
+            rp_id=rp, rp_name="ByteSwamp", user_name=g.user["email"], user_id=f"cloudbrowser-{uid}".encode(),
+            exclude_credentials=keys, authenticator_selection=wa.AuthenticatorSelectionCriteria(
+                user_verification=wa.UserVerificationRequirement.REQUIRED))
+        accounts.set_challenge(g.login["key"], o.challenge, "add")
+    else:
+        raise Problem("Verify your email and phone first.", 403)
+    return jsonify(ok=True, create=step != "use-passkey", options=json.loads(webauthn.options_to_json(o)))
+
+
+@app.route("/passkey/finish", methods=["POST"])
+def passkey_finish():
+    step, uid = next_step(g.user, g.login), g.user["id"]
+    want = dict(expected_rp_id=request.host.split(":")[0], expected_origin=origin(), require_user_verification=True)
+    credential = request.get_json(silent=True)
+    if not isinstance(credential, dict):
+        raise Problem("Passkey rejected.")
+    if step == "use-passkey":
+        challenge = accounts.take_challenge(g.login["key"], "use")
+        k = accounts.one("SELECT * FROM passkeys WHERE id=? AND user_id=?", str(credential.get("id")), uid)
+        if not k:
+            raise Problem("Passkey rejected.")
+        try:
+            v = webauthn.verify_authentication_response(
+                credential=credential, expected_challenge=challenge, credential_public_key=k["public_key"],
+                credential_current_sign_count=k["counter"], **want)
+        except Exception as e:
+            print(f"[passkey] {type(e).__name__}", flush=True)
+            raise Problem("Passkey rejected.")
+        accounts.run("UPDATE passkeys SET counter=? WHERE id=?", v.new_sign_count, k["id"])
+    elif step in (None, "add-passkey"):
+        challenge = accounts.take_challenge(g.login["key"], "add")
+        try:
+            v = webauthn.verify_registration_response(credential=credential, expected_challenge=challenge, **want)
+        except Exception as e:
+            print(f"[passkey] {type(e).__name__}", flush=True)
+            raise Problem("Passkey rejected.")
+        try:
+            accounts.run("INSERT INTO passkeys VALUES (?,?,?,?,?)", webauthn.helpers.bytes_to_base64url(v.credential_id),
+                         uid, v.credential_public_key, v.sign_count, time.time())
+        except sqlite3.IntegrityError:
+            raise Problem("That passkey is already in use.")
+    else:
+        raise Problem("Verify your email and phone first.", 403)
+    accounts.run("UPDATE logins SET proven=1 WHERE key=?", g.login["key"])
+    return jsonify(ok=True, next="/account" if step is None else "/")
+
+
+# ---------------------------------------------------------------------------
+# Account
+# ---------------------------------------------------------------------------
+
+@app.route("/account")
+def account():
+    uid = g.user["id"]
+    return render_template(
+        "account.html", stay_choices=accounts.LOGIN_CHOICES, max_minutes=MAX_MINUTES, this_login=g.login["key"],
+        passkeys=accounts.rows("SELECT * FROM passkeys WHERE user_id=? ORDER BY created", uid),
+        logins=accounts.rows("SELECT * FROM logins WHERE user_id=? ORDER BY used DESC", uid))
+
+
+@app.route("/account/settings", methods=["POST"])
+def account_settings():
+    if not form("stay").isdigit() or int(form("stay")) not in accounts.LOGIN_CHOICES:
+        raise Problem("Choose how long to stay logged in.")
+    accounts.run("UPDATE users SET stay=?, minutes=? WHERE id=?", int(form("stay")), form_minutes(), g.user["id"])
+    return jsonify(ok=True, message="Saved.")
+
+
+@app.route("/account/password", methods=["POST"])
+def account_password():
+    confirm_password()
+    accounts.set_password(g.user["id"], form("new_password", 2048), keep=g.login["key"])
+    return jsonify(ok=True, message="Password changed. Other devices were logged out.")
+
+
+@app.route("/account/logout-others", methods=["POST"])
+def account_logout_others():
+    accounts.run("DELETE FROM logins WHERE user_id=? AND key<>?", g.user["id"], g.login["key"])
+    return jsonify(ok=True, next="/account")
+
+
+@app.route("/account/logout/<key>", methods=["POST"])
+def account_logout_one(key):
+    accounts.run("DELETE FROM logins WHERE user_id=? AND key=?", g.user["id"], key)
+    return jsonify(ok=True, next="/account")
+
+
+@app.route("/account/passkey/remove", methods=["POST"])
+def passkey_remove():
+    confirm_password()
+    with accounts.tx() as c:
+        n = c.execute("SELECT count(*) n FROM passkeys WHERE user_id=?", (g.user["id"],)).fetchone()["n"]
+        if n < 2 and g.user["role"] != "owner":
+            raise Problem("Add another passkey before you remove this one.", 409)
+        c.execute("DELETE FROM passkeys WHERE id=? AND user_id=?", (form("id"), g.user["id"]))
+    return jsonify(ok=True, next="/account")
+
+
+@app.route("/account/export")
+def account_export():
+    uid = g.user["id"]
+    def table(sql):
+        return [dict(r) for r in accounts.rows(sql, uid)]
+    body = {
+        "account": {k: g.user[k] for k in ("email", "phone", "role", "rules_at", "stay", "minutes", "created")},
+        "logins": table("SELECT created, used, device FROM logins WHERE user_id=?"),
+        "time": table("SELECT created, seconds, reason FROM ledger WHERE user_id=?"),
+        "payments": table("SELECT created, id, seconds, amount, currency, status FROM payments WHERE user_id=?"),
+        "browsers": table("SELECT browser, started, ends FROM browsers WHERE user_id=?")}
+    return Response(json.dumps(body, indent=2), mimetype="application/json",
+                    headers={"Content-Disposition": "attachment; filename=cloud-browser-account.json"})
+
+
+@app.route("/account/delete", methods=["POST"])
+def account_delete():
+    confirm_password()
+    if g.user["role"] == "owner":
+        raise Problem("The owner's account can't be deleted.", 409)
+    for b in open_browsers(g.user["id"]):
+        end_browser(b["id"])
+    accounts.run("DELETE FROM users WHERE id=?", g.user["id"])
+    resp = jsonify(ok=True, next="/")
+    resp.delete_cookie(SESSION_COOKIE)
+    return resp
+
+
+# ---------------------------------------------------------------------------
+# Time: balance and payments
+# ---------------------------------------------------------------------------
+
+@app.route("/time")
+def time_page():
+    uid, paid = g.user["id"], request.args.get("paid", "")
+    result = None
+    if accounts.one("SELECT 1 FROM payments WHERE id=? AND user_id=?", paid, uid):
+        try:
+            result = payments.settle(paid)
+        except payments.stripe.StripeError:
+            result = "pending"
+    return render_template(
+        "time.html", balance=max(accounts.balance(uid), 0), packs=payments.packs(), test_mode=payments.test_mode(),
+        result=result,
+        ledger=accounts.rows("SELECT * FROM ledger WHERE user_id=? ORDER BY id DESC LIMIT 30", uid))
+
+
+@app.route("/time/checkout", methods=["POST"])
+def checkout():
+    return jsonify(ok=True, next=payments.checkout(g.user, form("price"), origin()))
+
+
+@app.route("/stripe/webhook", methods=["POST"])
+def stripe_webhook():
+    payments.webhook(request.get_data(), request.headers.get("Stripe-Signature", ""))
+    return jsonify(ok=True)
+
+
+# ---------------------------------------------------------------------------
+# Pages
+# ---------------------------------------------------------------------------
 
 def stream_url(name):
     return f"/p/{name}/?path=p/{name}/websockify&autoconnect=true&resize=remote"
 
+
 _stream_cache = {}
+
 
 @app.route("/internal/stream-auth/<name>")
 def stream_auth(name):
     """The gateway asks this before proxying anything under /p/<name>/.
-    It answers with where the profile is and its VNC login, which the gateway
+    It answers with where the browser is and its VNC login, which the gateway
     adds to the upstream request. The gateway never exposes this route."""
     if request.headers.get("X-Toast-Gateway") != "1":
         return "", 404
     hit = _stream_cache.get(name)
     if not hit or time.monotonic() - hit[0] > 5:
-        p = get_profile_by_name(name)
-        if not p or not p["running"] or not p["ip"]:
-            return "", 403
-        login_header = base64.b64encode(f"{KASM_USER}:{p['vnc_pw']}".encode()).decode()
-        hit = (time.monotonic(), p["ip"], f"Basic {login_header}")
+        b = accounts.one("SELECT * FROM browsers WHERE id=? AND status='open' AND (ends IS NULL OR ends > ?)", name, time.time())
+        if b:
+            hit = (time.monotonic(), b["ip"], b["password"], b["user_id"])
+        else:
+            p = get_profile_by_name(name) if g.user["role"] == "owner" else None
+            if not p or not p["running"] or not p["ip"]:
+                return "", 403
+            hit = (time.monotonic(), p["ip"], p["vnc_pw"], None)
         _stream_cache[name] = hit
+    _, ip, password, belongs_to = hit
+    # A throwaway browser is only for whoever started it, the owner included.
+    if belongs_to != g.user["id"] if belongs_to is not None else g.user["role"] != "owner":
+        return "", 403
     resp = Response(status=204)
-    resp.headers["X-Toast-Upstream"] = f"{hit[1]}:{KASM_INTERNAL_PORT}"
-    resp.headers["X-Toast-Authorization"] = hit[2]
+    resp.headers["X-Toast-Upstream"] = f"{ip}:{vnc.KASM_INTERNAL_PORT}"
+    resp.headers["X-Toast-Authorization"] = "Basic " + base64.b64encode(f"{vnc.KASM_USER}:{password}".encode()).decode()
     return resp
 
+
 @app.route("/")
-def index():
-    profiles = get_profiles()
-    profiles_data = [
-        {"name": p["name"], "running": p["running"], "deployed": p["deployed"], "url": stream_url(p["name"])}
-        for p in profiles
-    ]
-    return render_template_string(DASHBOARD_HTML, profiles=profiles,
-                                   profiles_data=profiles_data, stream_url=stream_url)
+def home():
+    if not g.user:
+        return render_template("landing.html", packs=payments.packs(),
+                               browsers=catalog(), open=accounts.signup_open())
+    if next_step(g.user, g.login):
+        return redirect("/verify")
+    owner = g.user["role"] == "owner"
+    return render_template(
+        "home.html", browsers=catalog(), mine=open_browsers(g.user["id"]), now=time.time(), max_minutes=MAX_MINUTES,
+        profiles=get_profiles() if owner else [], balance=max(accounts.balance(g.user["id"]), 0),
+        timers={t["profile"]: t["ends"] for t in accounts.rows("SELECT * FROM timers")} if owner else {})
+
+
+@app.route("/live/<name>")
+def live(name):
+    b = accounts.one("SELECT * FROM browsers WHERE id=? AND user_id=? AND status='open'", name, g.user["id"])
+    if b:
+        title, ends, kind = NAMES.get(b["browser"], b["browser"]), b["ends"], "browser"
+    else:
+        p = get_profile_by_name(name) if g.user["role"] == "owner" else None
+        if not p or not p["running"]:
+            return redirect("/")
+        t = accounts.one("SELECT ends FROM timers WHERE profile=?", name)
+        title, ends, kind = name.capitalize(), t["ends"] if t else None, "profile"
+    others = [(x["id"], NAMES.get(x["browser"], x["browser"])) for x in open_browsers(g.user["id"])]
+    if g.user["role"] == "owner":
+        others = [(x["name"], x["name"].capitalize()) for x in get_profiles() if x["running"]] + others
+    return render_template("live.html", name=name, title=title, kind=kind, others=others, url=stream_url(name),
+                           left=None if ends is None else max(int(ends - time.time()), 0))
+
+
+@app.route("/system")
+def system():
+    count = accounts.one("SELECT count(*) n, sum(role='customer') customers FROM users")
+    return render_template(
+        "system.html", profiles=get_profiles(), customers=count["customers"] or 0, max_browsers=MAX_BROWSERS,
+        open_now=accounts.one("SELECT count(*) n FROM browsers WHERE status IN ('starting','open')")["n"],
+        browsers=catalog(), mail=accounts.mail_ready(), sms=accounts.sms_ready(), stripe=payments.ready(),
+        webhook=bool(payments.WEBHOOK_SECRET), test_mode=payments.test_mode(), packs=payments.packs(),
+        paid=accounts.rows("SELECT * FROM payments WHERE status='paid' ORDER BY created DESC LIMIT 20"), money=payments.money)
+
+
+# ---------------------------------------------------------------------------
+# API for the owner and for handibot
+# ---------------------------------------------------------------------------
 
 @app.route("/api/profiles")
 def api_profiles():
     return jsonify([{k: v for k, v in p.items() if k not in ("vnc_pw", "ip")} for p in get_profiles()])
+
 
 @app.route("/api/container/<name>/<action>", methods=["POST"])
 def api_container(name, action):
@@ -1265,14 +927,15 @@ def api_container(name, action):
     result = container_action(name, action)
     return jsonify(result)
 
+
 @app.route("/api/control/<name>/screenshot", methods=["GET"])
 def api_control_screenshot(name):
     p, err = require_running_profile(name)
     if err:
         return err
     try:
-        png_bytes = vnc_pool.execute(name, p["ip"], p["vnc_pw"], _capture_png)
-    except VNCError as e:
+        png_bytes = vnc.vnc_pool.execute(name, p["ip"], p["vnc_pw"], vnc._capture_png)
+    except vnc.VNCError as e:
         return jsonify({"ok": False, "error": f"vnc error: {e}"}), 502
     return Response(png_bytes, mimetype="image/png")
 
@@ -1286,8 +949,8 @@ def api_control_move(name):
     if not isinstance(x, int) or not isinstance(y, int):
         return jsonify({"ok": False, "error": "x and y (int) required"}), 400
     try:
-        vnc_pool.execute(name, p["ip"], p["vnc_pw"], lambda c: c.mouseMove(x, y))
-    except VNCError as e:
+        vnc.vnc_pool.execute(name, p["ip"], p["vnc_pw"], lambda c: c.mouseMove(x, y))
+    except vnc.VNCError as e:
         return jsonify({"ok": False, "error": f"vnc error: {e}"}), 502
     return jsonify({"ok": True})
 
@@ -1304,8 +967,8 @@ def api_control_click(name):
         c.mouseMove(x, y)
         c.mousePress(button)
     try:
-        vnc_pool.execute(name, p["ip"], p["vnc_pw"], op)
-    except VNCError as e:
+        vnc.vnc_pool.execute(name, p["ip"], p["vnc_pw"], op)
+    except vnc.VNCError as e:
         return jsonify({"ok": False, "error": f"vnc error: {e}"}), 502
     return jsonify({"ok": True})
 
@@ -1318,8 +981,8 @@ def api_control_type(name):
     if not isinstance(text, str) or not text:
         return jsonify({"ok": False, "error": "text (str) required"}), 400
     try:
-        vnc_pool.execute(name, p["ip"], p["vnc_pw"], lambda c: _type_text(c, text))
-    except VNCError as e:
+        vnc.vnc_pool.execute(name, p["ip"], p["vnc_pw"], lambda c: vnc._type_text(c, text))
+    except vnc.VNCError as e:
         return jsonify({"ok": False, "error": f"vnc error: {e}"}), 502
     return jsonify({"ok": True})
 
@@ -1332,12 +995,24 @@ def api_control_keypress(name):
     if not key:
         return jsonify({"ok": False, "error": "key (str) required, e.g. Return, Tab, ctrl-a"}), 400
     try:
-        vnc_pool.execute(name, p["ip"], p["vnc_pw"], lambda c: c.keyPress(key))
-    except VNCError as e:
+        vnc.vnc_pool.execute(name, p["ip"], p["vnc_pw"], lambda c: c.keyPress(key))
+    except vnc.VNCError as e:
         return jsonify({"ok": False, "error": f"vnc error: {e}"}), 502
     return jsonify({"ok": True})
 
+
+def end_all():
+    """For ./toast.sh down. Everyone gets their unused time back."""
+    for b in accounts.rows("SELECT id FROM browsers WHERE status IN ('starting','open')"):
+        end_browser(b["id"])
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["end-all"]:
+        sys.exit(end_all())
     from waitress import serve
     check_config()
-    serve(app, host="0.0.0.0", port=8080, threads=16)
+    accounts.init(OWNER_EMAIL, PASSWORD_HASH)
+    threading.Thread(target=housekeeper, daemon=True).start()
+    host, _, port = os.environ.get("TOAST_LISTEN", "0.0.0.0:8080").partition(":")
+    serve(app, host=host, port=int(port), threads=32)

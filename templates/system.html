@@ -1,0 +1,13 @@
+{% extends "base.html" %}{% block title %}System{% endblock %}
+{% block main %}{% macro row(label, ok, yes, no) %}<tr><td>{{ label }}</td><td><span class="state {{ 'on' if ok }}">{{ yes if ok else no }}</span></td></tr>{% endmacro %}
+<section><div class="wrap"><h1>System</h1><div class="scroll"><table><tbody>
+<tr><td>Customers</td><td>{{ customers }}</td></tr><tr><td>Browsers in use</td><td>{{ open_now }} of {{ max_browsers }}</td></tr>
+<tr><td>Browsers installed</td><td>{{ browsers|map("replace", "-browser", "")|join(", ") or "None. Run ./toast.sh pull" }}</td></tr>
+{{ row("Email codes", mail, "Set up", "Not set up. Sign-up is closed.") }}{{ row("Text codes", sms, "Set up", "Not set up. Sign-up is closed.") }}
+{{ row("Stripe", stripe and packs, "Test mode" if test_mode else "Live", "Prices not working. Check TOAST_STRIPE_PRICES." if stripe else "Not set up") }}
+{{ row("Stripe webhook", webhook, "Set up", "Not set up. Payments still work, but refunds won't take time back.") }}
+</tbody></table></div></div></section>
+{% if profiles %}<section class="alt"><div class="wrap"><h2>Traffic capture on your saved profiles</h2><p class="muted">handibot can be set to read a profile's traffic. If it is, it shows here.</p><div class="scroll"><table><tbody>
+{% for p in profiles %}<tr><td>{{ p.name|capitalize }}</td><td>{% if p.watched %}<b>On: {{ p.watched|join("; ") }}</b>{% else %}Off{% endif %}</td></tr>{% endfor %}</tbody></table></div></div></section>{% endif %}
+<section><div class="wrap"><h2>Payments</h2>{% if paid %}<div class="scroll"><table><thead><tr><th>When</th><th>Amount</th><th>Time</th><th>Taken back</th></tr></thead><tbody>
+{% for p in paid %}<tr><td>{{ p.created|day }}</td><td>{{ money(p.amount or 0, p.currency or "usd") }}</td><td>{{ p.seconds|duration }}</td><td>{{ p.reversed|duration if p.reversed else "" }}</td></tr>{% endfor %}</tbody></table></div>{% else %}<p class="muted">None yet.</p>{% endif %}</div></section>{% endblock %}

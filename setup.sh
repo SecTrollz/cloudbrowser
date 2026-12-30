@@ -1,103 +1,55 @@
 #!/usr/bin/env bash
-# ╔══════════════════════════════════════════╗
-# ║   Toast Browser — Setup Script           ║
-# ╚══════════════════════════════════════════╝
+# ByteSwamp Cloud Browser: first-time setup. Safe to run again.
 set -e
+cd "$(dirname "$0")"
 
-BOLD="\033[1m"
-GREEN="\033[0;32m"
-CYAN="\033[0;36m"
-YELLOW="\033[0;33m"
-RED="\033[0;31m"
-RESET="\033[0m"
+for tool in docker openssl curl; do
+  command -v "$tool" >/dev/null || { echo "Install $tool first."; exit 1; }
+done
+docker compose version >/dev/null 2>&1 || { echo "Install Docker Compose v2 first."; exit 1; }
 
-echo -e "${BOLD}${CYAN}"
-cat << 'EOF'
-  ██████  ██   ██  ██████  ███████ ████████ 
- ██       ██   ██ ██    ██ ██         ██    
- ██   ███ ███████ ██    ██ ███████    ██    
- ██    ██ ██   ██ ██    ██      ██    ██    
-  ██████  ██   ██  ██████  ███████    ██    
-                                            
- BROWSER — Self-Hosted Profile Manager
-EOF
-echo -e "${RESET}"
-
-# ── Check deps ───────────────────────────────────────────
-check_dep() {
-  if ! command -v "$1" &>/dev/null; then
-    echo -e "${RED}✗ $1 not found. Please install it first.${RESET}"
-    exit 1
-  fi
-  echo -e "${GREEN}✓ $1 found${RESET}"
-}
-
-echo -e "\n${BOLD}Checking dependencies...${RESET}"
-check_dep docker
-if ! docker compose version &>/dev/null; then
-  echo -e "${RED}✗ Docker Compose v2 not found. Please install it first.${RESET}"
-  exit 1
-fi
-echo -e "${GREEN}✓ docker compose found${RESET}"
-
-# ── .env setup ───────────────────────────────────────────
-if [ ! -f ".env" ]; then
-  echo -e "\n${BOLD}Creating .env from template...${RESET}"
+# ---- Settings ----
+# Random values for everything you never have to type.
+if [ ! -f .env ]; then
   cp .env.example .env
-
-  chmod 600 .env
-
-  # Random values for everything. You never need to type the VNC ones: the
-  # gateway signs you in to each profile once you've logged in.
   while grep -q '=GENERATE$' .env; do
-    sed -i "0,/=GENERATE$/s//=$(openssl rand -hex 24)/" .env
+    sed -i "0,/=GENERATE\$/s//=$(openssl rand -hex 24)/" .env
   done
-  echo -e "${GREEN}✓ .env created with random secrets${RESET}"
+  echo "Made .env with random secrets."
+fi
+chmod 600 .env
+
+if ! grep -q '^TOAST_OWNER_EMAIL=.*@' .env; then
+  read -rp "Your email, for your own login: " email
+  [[ "$email" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$ ]] || { echo "That isn't an email address."; exit 1; }
+  sed -i '/^TOAST_OWNER_EMAIL=/d' .env
+  echo "TOAST_OWNER_EMAIL=$email" >> .env
+fi
+if ! grep -q '^TOAST_LAUNCHER_TOKEN=.' .env; then  # from an older version
+  echo "TOAST_LAUNCHER_TOKEN=$(openssl rand -hex 24)" >> .env
 fi
 
-# ── Build, then choose the login password ────────────────
-echo -e "\n${BOLD}Building dashboard...${RESET}"
-docker build -q -t toast-dashboard . >/dev/null
+# ---- Build ----
+echo "Building..."
+docker build -q --pull -t toast-dashboard . >/dev/null
+docker build -q --pull -t toast-firewall firewall >/dev/null
+grep -q '^TOAST_PASSWORD_HASH=scrypt:' .env || ./toast.sh set-password
 
-if ! grep -q '^TOAST_PASSWORD_HASH=scrypt:' .env; then
-  echo -e "\n${BOLD}Choose the password for the login page${RESET}"
-  ./toast.sh set-password
-fi
+# ---- Browsers ----
+echo "Downloading browsers. This can take a while..."
+./toast.sh pull
 
-# ── Pull images ──────────────────────────────────────────
-echo -e "\n${BOLD}Pulling browser images (this may take a few minutes)...${RESET}"
-echo -e "${CYAN}Pulling Chrome...${RESET}"
-docker pull kasmweb/chrome:1.16.0
-
-echo -e "${CYAN}Pulling Firefox...${RESET}"
-docker pull kasmweb/firefox:1.16.0
-
-echo -e "${CYAN}Pulling Chromium...${RESET}"
-docker pull kasmweb/chromium:1.16.0
-
-echo -e "${CYAN}Pulling Tor Browser...${RESET}"
-docker pull kasmweb/tor-browser:1.16.0
-
-# ── Create profiles dir ──────────────────────────────────
-mkdir -p profiles
-
-# ── Start ────────────────────────────────────────
-echo -e "\n${BOLD}Starting Toast Browser stack...${RESET}"
+# ---- Start ----
 docker compose up -d
-
-# ── Wait for dashboard ───────────────────────────────────
-echo -e "\n${BOLD}Waiting for dashboard to be ready...${RESET}"
-for i in {1..20}; do
-  if curl -sf http://localhost:8081 &>/dev/null; then
-    break
+for _ in {1..40}; do
+  if curl -sf http://localhost:8081/healthz >/dev/null; then
+    echo
+    echo "Cloud Browser is running: http://localhost:8081"
+    echo "Log in with your email and the password you chose."
+    echo "Run ./toast.sh help for the other commands."
+    exit 0
   fi
-  echo -n "."
   sleep 1
 done
-
-echo -e "\n\n${GREEN}${BOLD}✓ Toast Browser is running!${RESET}\n"
-echo -e "  Dashboard:  ${BOLD}http://localhost:8081${RESET}"
-echo ""
-echo -e "  Log in with the password you just chose, then open any profile from there."
-echo ""
-echo -e "${CYAN}  Run './toast.sh help' for management commands${RESET}\n"
+echo "It didn't answer. Look at: docker logs toast_dashboard, and docker logs toast_gateway"
+exit 1

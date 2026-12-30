@@ -1,0 +1,1 @@
+{% macro choices(list) %}<div class="choices" role="group" aria-label="How long">{% for m, label in list %}<button class="btn" type="button" value="{{ m }}">{{ label }}</button>{% endfor %}</div>{% endmacro %}

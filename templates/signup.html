@@ -1,0 +1,11 @@
+{% extends "base.html" %}{% block title %}Sign up{% endblock %}
+{% block main %}<section><div class="wrap"><div class="narrow"><h1>Sign up</h1>
+{% if open %}<p class="muted">You'll need an email address, a phone that gets texts, and a passkey.</p>
+<form data-send="/signup">
+  <label for="email">Email</label><input id="email" name="email" type="email" autocomplete="username" required>
+  <label for="password">Password <small class="muted">At least 12 characters</small></label><input id="password" name="password" type="password" autocomplete="new-password" minlength="12" required>
+  <label class="check"><input type="checkbox" name="rules" value="yes" required><span>I accept the <a class="textlink" href="/rules" target="_blank">rules</a></span></label>
+  <button class="btn primary">Sign up</button><p class="msg" role="alert"></p>
+</form>{% else %}<p>Sign-up isn't open yet.</p>{% endif %}
+<p>Have an account? <a class="textlink" href="/login">Log in</a></p>
+</div></div></section>{% endblock %}

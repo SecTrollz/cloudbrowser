@@ -1,4 +1,9 @@
 .env
+.env.*
+!.env.example
 profiles/
 data/
+backups/
 *.log
+*.db
+__pycache__/

@@ -1,0 +1,12 @@
+{% extends "base.html" %}{% block title %}Verify{% endblock %}
+{% block main %}<section><div class="wrap"><div class="narrow">
+{% if step == "email" %}<h1>Verify your email</h1><p>{{ half_user.email }}</p>
+<button class="btn" type="button" data-post="/verify/send" data-msg="#sent">Send a code</button><p class="msg" id="sent" role="status"></p>
+<form data-send="/verify/code"><label for="code">Code</label><input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" required><button class="btn primary">Verify</button><p class="msg" role="alert"></p></form>
+{% elif step == "phone" %}<h1>Verify your phone</h1>
+<form data-send="/verify/phone"><label for="phone">Phone <small class="muted">With country code, like +12025550100</small></label><input id="phone" name="phone" type="tel" autocomplete="tel" value="{{ half_user.phone or '' }}" required><button class="btn">Text me a code</button><p class="msg" role="alert"></p></form>
+<form data-send="/verify/code"><label for="code">Code</label><input id="code" name="code" inputmode="numeric" autocomplete="one-time-code" required><button class="btn primary">Verify</button><p class="msg" role="alert"></p></form>
+{% else %}<h1>{{ "Add a passkey" if step == "add-passkey" else "Use your passkey" }}</h1>
+<p class="muted">A passkey is your fingerprint, face, screen lock or security key.</p>
+<button class="btn primary" type="button" id="passkey">{{ "Add a passkey" if step == "add-passkey" else "Continue" }}</button><p class="msg" role="alert"></p>{% endif %}
+</div></div></section>{% endblock %}

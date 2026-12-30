@@ -1,12 +1,16 @@
 # Traffic capture wiring (handibot integration)
 
+Off unless you turn it on. It only applies to the owner's saved profiles, never to
+customers' browsers. While it's on for a profile, the site's Browsers and System
+pages say so.
+
 Two tiers - see `~/repos/handibot`'s README "Traffic capture and rule
 enforcement" for the full picture. This file covers only the cloudbrowser
 side of each.
 
 **Status: best-effort, not live-verified end-to-end.** The entrypoint
 wrapper below is built against facts confirmed directly against the pulled
-`kasmweb/chrome:1.16.0`/`kasmweb/firefox:1.16.0`/`kasmweb/chromium:1.16.0`
+`kasmweb/chrome:1.18.0-rolling-weekly`/`kasmweb/firefox:1.18.0-rolling-weekly`/`kasmweb/chromium:1.18.0-rolling-weekly`
 images this session (`docker inspect`'s reported ENTRYPOINT/CMD/USER,
 `docker cp`'d contents of `/dockerstartup/custom_startup.sh` and
 `/dockerstartup/vnc_startup.sh`, confirmed `setpriv` is present, confirmed

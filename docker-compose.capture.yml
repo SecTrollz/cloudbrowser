@@ -2,10 +2,10 @@
 #
 #   docker compose -f docker-compose.yml -f docker-compose.capture.yml up -d
 #
-# While this is on, every profile writes its TLS session keys to
+# While this is on, the profiles below write their TLS session keys to
 # ./data/keylogs. Anyone with those files plus a recording of the traffic can
-# read it, banking included. Remove a profile below to leave it out, and
-# delete ./data/keylogs when you're done.
+# read it. Banking and Tor are left out on purpose. Delete ./data/keylogs when
+# you're done.
 
 services:
   traffic_capture:
@@ -37,21 +37,9 @@ services:
     environment:
       - SSLKEYLOGFILE=/keylog/keylog.log
 
-  browser_research:
-    volumes:
-      - ./data/keylogs/research:/keylog
-    environment:
-      - SSLKEYLOGFILE=/keylog/keylog.log
-
   browser_social:
     volumes:
       - ./data/keylogs/social:/keylog
-    environment:
-      - SSLKEYLOGFILE=/keylog/keylog.log
-
-  browser_banking:
-    volumes:
-      - ./data/keylogs/banking:/keylog
     environment:
       - SSLKEYLOGFILE=/keylog/keylog.log
 

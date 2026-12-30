@@ -1,0 +1,8 @@
+{
+  "work":     {"image": "kasmweb/chrome:1.16.0",      "browser": "chrome",   "color": "#3B82F6", "icon": "💼", "lang": "en-US", "tz": "America/New_York"},
+  "personal": {"image": "kasmweb/firefox:1.16.0",     "browser": "firefox",  "color": "#F97316", "icon": "🏠", "lang": "en-GB", "tz": "Europe/London"},
+  "research": {"image": "kasmweb/tor-browser:1.16.0", "browser": "tor",      "color": "#8B5CF6", "icon": "🔬", "lang": "de-DE", "tz": "Europe/Berlin"},
+  "social":   {"image": "kasmweb/chrome:1.16.0",      "browser": "chrome",   "color": "#EC4899", "icon": "📱", "lang": "en-AU", "tz": "Australia/Sydney"},
+  "banking":  {"image": "kasmweb/firefox:1.16.0",     "browser": "firefox",  "color": "#10B981", "icon": "🏦", "lang": "en-US", "tz": "America/Chicago"},
+  "dev":      {"image": "kasmweb/chromium:1.16.0",    "browser": "chromium", "color": "#BE721B", "icon": "🍞", "lang": "en-US", "tz": "America/Los_Angeles"}
+}

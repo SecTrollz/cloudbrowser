@@ -1,0 +1,20 @@
+{% extends "base.html" %}{% block title %}Account{% endblock %}
+{% block main %}<section><div class="wrap"><h1>Account</h1><p class="lead">{{ user.email }}</p><div class="cards">
+<div class="card"><h2>Time settings</h2><form data-send="/account/settings">
+  <label for="stay">Log me out after being away for</label><select id="stay" name="stay">{% for s, label in stay_choices.items() %}<option value="{{ s }}"{% if s == user.stay %} selected{% endif %}>{{ label }}</option>{% endfor %}</select>
+  <label for="minutes">Usual browser time, in minutes</label><input id="minutes" name="minutes" type="number" min="10" max="{{ max_minutes }}" value="{{ user.minutes }}" required>
+  <button class="btn primary">Save</button><p class="msg" role="alert"></p></form></div>
+<div class="card"><h2>Change password</h2><form data-send="/account/password" data-clear>
+  <label for="pw1">Current password</label><input id="pw1" name="password" type="password" autocomplete="current-password" required>
+  <label for="pw2">New password <small class="muted">At least 12 characters</small></label><input id="pw2" name="new_password" type="password" autocomplete="new-password" minlength="12" required>
+  <button class="btn">Change password</button><p class="msg" role="alert"></p></form></div>
+<div class="card"><h2>Passkeys</h2>{% for k in passkeys %}<form data-send="/account/passkey/remove" data-confirm="Remove this passkey?"><input type="hidden" name="id" value="{{ k.id }}"><p>Added {{ k.created|day }}</p>
+  <label for="rm{{ loop.index }}">Password</label><input id="rm{{ loop.index }}" name="password" type="password" autocomplete="current-password" required><button class="btn">Remove</button><p class="msg" role="alert"></p></form>{% else %}<p class="muted">None yet. With one, a stolen password isn't enough to log in.</p>{% endfor %}
+  <form id="add-passkey"><label for="addpw">Password, to add a passkey</label><input id="addpw" name="password" type="password" autocomplete="current-password" required><button class="btn">Add a passkey</button><p class="msg" role="alert"></p></form></div>
+</div></div></section>
+<section class="alt"><div class="wrap"><div class="head"><h2>Where you're logged in</h2>{% if logins|length > 1 %}<button class="btn" type="button" data-post="/account/logout-others">Log out everywhere else</button>{% endif %}</div>
+<div class="scroll"><table><thead><tr><th>Device</th><th>Last used</th><th></th></tr></thead><tbody>
+{% for l in logins %}<tr><td>{{ l.device or "Unknown" }}</td><td>{{ l.used|day }}</td><td>{% if l.key == this_login %}This device{% else %}<button class="btn" type="button" data-post="/account/logout/{{ l.key }}">Log out</button>{% endif %}</td></tr>{% endfor %}</tbody></table></div></div></section>
+<section><div class="wrap"><h2>Your data</h2><p><a class="textlink" href="/account/export">Download it</a></p>
+{% if not is_owner %}<div class="narrow left"><form data-send="/account/delete" data-confirm="Delete your account and any time left on it? This can't be undone."><label for="delpw">Password, to delete your account</label><input id="delpw" name="password" type="password" autocomplete="current-password" required><button class="btn danger">Delete account</button><p class="msg" role="alert"></p></form></div>{% endif %}
+</div></section>{% endblock %}
