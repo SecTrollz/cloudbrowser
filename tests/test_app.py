@@ -10,12 +10,15 @@ import sys
 import time
 from types import SimpleNamespace as NS
 
+import docker
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 os.environ["TOAST_SECRET"] = "s" * 40
 os.environ["TOAST_DB"] = "/nonexistent/never-used.db"
 os.environ.pop("TOAST_TRUSTED_GATEWAY", None)
+
+docker.from_env = lambda **kw: None  # app.py connects when it loads; nothing here uses it
 
 import accounts  # noqa: E402
 import app as site  # noqa: E402
